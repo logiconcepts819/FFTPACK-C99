@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  unix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (GCC)
+            os: ubuntu-latest
+            cc: gcc
+          - name: Linux (Clang)
+            os: ubuntu-latest
+            cc: clang
+          - name: macOS (Apple Clang)
+            os: macos-latest
+            cc: clang
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build static and shared libraries
+        run: make all CC=${{ matrix.cc }}
+
+      - name: Run numerical verification suite
+        run: make test CC=${{ matrix.cc }}
+
+      - name: Build classic fallback benchmark (-DFFTPACK_NO_BLUESTEIN)
+        run: >-
+          make bench_fft_classic CC=${{ matrix.cc }}
+          CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
+
+      - name: Run ASan + UBSan suite
+        run: make sanitize CC=${{ matrix.cc }}
+
+  msys2:
+    name: Windows MSYS2 (${{ matrix.msystem }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - msystem: UCRT64
+            packages: >-
+              make
+              mingw-w64-ucrt-x86_64-gcc
+            run_sanitize: false
+          - msystem: CLANG64
+            packages: >-
+              make
+              mingw-w64-clang-x86_64-clang
+              mingw-w64-clang-x86_64-lld
+              mingw-w64-clang-x86_64-compiler-rt
+            run_sanitize: true
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup MSYS2 (${{ matrix.msystem }})
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: ${{ matrix.packages }}
+
+      - name: Build static and shared libraries
+        run: make all
+
+      - name: Run numerical verification suite
+        run: make test
+
+      - name: Build classic fallback benchmark (-DFFTPACK_NO_BLUESTEIN)
+        run: >-
+          make bench_fft_classic.exe
+          CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
+
+      - name: Run ASan + UBSan suite
+        if: matrix.run_sanitize
+        run: make sanitize
+
+  msvc:
+    name: Windows MSVC (cl.exe)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup MSVC x64 developer command prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and test static library (MSVC)
+        run: |
+          cl /nologo /TC /W4 /WX /O2 /c fft.c cfft.c trigfft.c
+          lib /nologo /OUT:fft_static.lib fft.obj cfft.obj trigfft.obj
+          cl /nologo /TC /W4 /WX /O2 ^
+             test_fft.c /Fe:test_fft_static.exe /link fft_static.lib
+          test_fft_static.exe
+
+      - name: Build and test DLL with FFTPACK_API import/export (MSVC)
+        run: |
+          cl /nologo /TC /W4 /WX /O2 /LD /DFFTPACK_BUILD_DLL ^
+             fft.c cfft.c trigfft.c /Fe:fft.dll /link /IMPLIB:fft.lib
+          cl /nologo /TC /W4 /WX /O2 /DFFTPACK_USE_DLL ^
+             test_fft.c /Fe:test_fft_dll.exe /link fft.lib
+          test_fft_dll.exe
+
+      - name: Build classic fallback library (MSVC /DFFTPACK_NO_BLUESTEIN)
+        run: |
+          cl /nologo /TC /W4 /WX /O2 /DFFTPACK_NO_BLUESTEIN ^
+             /c fft.c cfft.c trigfft.c
+
+      - name: Build and test with MSVC AddressSanitizer
+        run: |
+          cl /nologo /TC /W4 /WX /O1 /Zi /fsanitize=address ^
+             fft.c cfft.c trigfft.c test_fft.c /Fe:test_fft_asan.exe
+          test_fft_asan.exe
