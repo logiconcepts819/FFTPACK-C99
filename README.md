@@ -43,15 +43,18 @@ families.
   into $\lbrace 2, 3, 4, 5 \rbrace$) for larger primes. By default,
   `BLUESTEIN_MIN_PRIME` is `29` with 256-bit AVX, `37` with 128-bit SIMD, and
   `47` in scalar mode (overridable via `-DBLUESTEIN_MIN_PRIME=...`).
-- **Odd Composite Lengths with Large Prime Factors (`n = r * p`)**:
-  - For complex transforms (`cfft`), `cffti` emits Bluestein steps for any
-    prime factor `p >= BLUESTEIN_MIN_PRIME` while keeping Stockham
-    radix-`2, 3, 4, 5` passes for small factors.
-  - For real transforms (`rfft`, `cosq`, `sinq`, `cost`, `sint`), classic
-    `dradfg` is faster for `p < RFFT_COMPOSITE_MIN_PRIME` (`47` with 256-bit
-    AVX, `59` with 128-bit SIMD, `79` in scalar mode; overridable via
-    `-DRFFT_COMPOSITE_MIN_PRIME=...`), while larger odd composites run
-    Bluestein's algorithm directly.
+- **Composite Lengths with Large Prime Factors (`n = r * p`)**:
+  - For complex transforms (`cfft`), `cffti` emits Bluestein steps
+    (`passg_bluestein`) for any prime factor `p >= BLUESTEIN_MIN_PRIME` while
+    keeping Stockham radix-`2, 3, 4, 5` passes for small factors.
+  - For even real transforms (`n = 2k`) with a large prime factor, `rfft` runs
+    an in-place length-`k` complex FFT directly on `r` followed by a vectorized
+    real-unpack/pack pass.
+  - For odd composite real transforms (`rfft`, `cosq`, `sinq`, `cost`, `sint`),
+    `drftf1` / `drftb1` invoke native Hermitian-aware Bluestein passes
+    (`dradfg_bluestein` / `dradbg_bluestein`) for `p >= BLUESTEIN_MIN_PRIME`
+    while keeping real radix-`3, 5` and small-prime passes for all smaller
+    factors, using the same unified `BLUESTEIN_MIN_PRIME` threshold.
 - **128-Bit & 256-Bit SIMD Acceleration (`fft_simd.h`)**: Vectorizes 4
   single-precision lanes (x86/x86-64 SSE2/SSE3, ARMv7/AArch64 NEON) or 8
   single-precision lanes (x86/x86-64 AVX / AVX2 + FMA) across Stockham
@@ -72,7 +75,7 @@ families.
 | `fft.c` | Real (`rfft`) and quarter-wave cosine (`cosq`) transforms |
 | `cfft.c` | Complex (`cfft`) transforms and 5-smooth `passg_bluestein` |
 | `trigfft.c` | Quarter-wave sine (`sinq`), `cost`, `sint`, and `ezfft` |
-| `test_fft.c` | 60-length (4-profile) test suite vs. direct $O(N^2)$ DFT/DCT |
+| `test_fft.c` | 63-length (4-profile) test suite vs. direct $O(N^2)$ DFT/DCT |
 | `bench_fft.c` | Single forward `rfft` and `cfft` latency microbenchmark |
 | `Makefile` | Builds static/shared libraries, tests, and benchmarks |
 
@@ -93,18 +96,21 @@ pinned to a single performance core):
 |`47`|Prime (scalar cross)|0.91 μs|0.50 μs|0.23 μs|**0.14 μs**|**6.5x**|
 |`53`|Prime (Bluestein)|1.18 μs|0.62 μs|0.28 μs|**0.17 μs**|**6.9x**|
 |`61`|Prime (Bluestein)|1.58 μs|0.78 μs|0.38 μs|**0.26 μs**|**6.1x**|
-|`127`|Prime (Bluestein)|7.18 μs|1.45 μs|0.61 μs|**0.35 μs**|**20.5x**|
-|`141`|`3*47` (AVX cross)|1.22 μs|1.23 μs|1.19 μs|**0.54 μs**|**2.3x**|
-|`177`|`3*59` (SIMD cross)|1.91 μs|1.90 μs|1.16 μs|**0.82 μs**|**2.3x**|
-|`237`|`3*79` (scalar cross)|3.39 μs|2.88 μs|1.51 μs|**1.07 μs**|**3.2x**|
-|`257`|Prime (Bluestein)|30.09 μs|3.75 μs|1.83 μs|**1.11 μs**|**27.1x**|
-|`509`|Prime (Bluestein)|118.23 μs|7.09 μs|2.97 μs|**1.72 μs**|**68.7x**|
-|`1009`|Prime (Bluestein)|466.82 μs|18.20 μs|8.56 μs|**5.42 μs**|**86.1x**|
-|`4099`|Prime (Bluestein)|7.80 ms|83.34 μs|39.25 μs|**31.23 μs**|**250x**|
-|`8198`|`2*4099` even blue|8.47 ms|90.44 μs|42.63 μs|**33.64 μs**|**252x**|
-|`16411`|Prime (Bluestein)|125.15 ms|432.93 μs|208.52 μs|**169.38 μs**|**739x**|
-|`65536`|Pow2 ($2^{16}$)|154.94 μs|157.02 μs|86.11 μs|**84.86 μs**|**1.8x**|
-|`65537`|Prime ($2^{16}+1$)|1.99 s|1.77 ms|**897.19 μs**|924.55 μs|**2,218x**|
+|`87`|`3*29` (AVX cross)|0.47 μs|0.47 μs|0.45 μs|**0.34 μs**|**1.4x**|
+|`111`|`3*37` (SIMD cross)|0.78 μs|0.77 μs|0.54 μs|**0.42 μs**|**1.9x**|
+|`127`|Prime (Bluestein)|7.19 μs|1.44 μs|0.62 μs|**0.37 μs**|**19.4x**|
+|`141`|`3*47` (scalar cross)|1.23 μs|1.19 μs|0.59 μs|**0.40 μs**|**3.1x**|
+|`177`|`3*59` odd comp|1.90 μs|1.48 μs|0.79 μs|**0.58 μs**|**3.3x**|
+|`237`|`3*79` odd comp|3.38 μs|1.97 μs|1.05 μs|**0.76 μs**|**4.4x**|
+|`257`|Prime (Bluestein)|30.07 μs|3.78 μs|1.83 μs|**1.16 μs**|**25.9x**|
+|`509`|Prime (Bluestein)|119.76 μs|7.11 μs|3.08 μs|**1.78 μs**|**67.3x**|
+|`1009`|Prime (Bluestein)|471.95 μs|18.15 μs|8.75 μs|**5.39 μs**|**87.6x**|
+|`3149`|`47*67` odd comp|40.60 μs|40.02 μs|21.09 μs|**15.01 μs**|**2.7x**|
+|`4099`|Prime (Bluestein)|7.80 ms|83.54 μs|39.84 μs|**32.74 μs**|**238x**|
+|`8198`|`2*4099` even blue|8.52 ms|90.69 μs|42.23 μs|**33.95 μs**|**251x**|
+|`16411`|Prime (Bluestein)|125.46 ms|433.91 μs|209.03 μs|**171.78 μs**|**730x**|
+|`65536`|Pow2 ($2^{16}$)|159.08 μs|156.54 μs|**85.15 μs**|90.20 μs|**1.9x**|
+|`65537`|Prime ($2^{16}+1$)|1.99 s|1.77 ms|955.93 μs|**936.28 μs**|**2,130x**|
 
 *Note:* Speedup compares the fastest SIMD column against Classic. For
 L1/L2-resident compute-bound lengths (`29`–`16411`), AVX2+FMA adds
@@ -235,7 +241,7 @@ void run_ezfft(int n, const float *input, float *reconstructed) {
 | `make` | Builds `libfft.a`, shared library, and `test_fft` |
 | `make static` | Builds only the static library (`libfft.a`) |
 | `make shared` | Builds only the shared library (`.so` / `.dylib` / `.dll`) |
-| `make test` | Runs the 60-length (4-profile) numerical verification suite |
+| `make test` | Runs the 63-length (4-profile) numerical verification suite |
 | `make test-avx2` | Builds and runs the test suite with `-mavx2 -mfma` |
 | `make test-arm64` | Cross-compile and run tests under QEMU ARM64 |
 | `make bench` | Builds and runs `bench_fft` with Bluestein and SSE3 SIMD |

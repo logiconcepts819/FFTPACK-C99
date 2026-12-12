@@ -146,37 +146,61 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac);
 
 #ifndef FFTPACK_NO_BLUESTEIN
 /*
- * Prime crossover thresholds between O(p^2) generic passg/dradfg
- * and O(p log p) 5-smooth Bluestein convolution.
- * Can be overridden at compile time via -DBLUESTEIN_MIN_PRIME=...
- * and -DRFFT_COMPOSITE_MIN_PRIME=... when benchmarking new architectures.
+ * Prime crossover threshold between O(p^2) generic passg/dradfg
+ * and O(p log p) 5-smooth Bluestein convolution (applies uniformly to both
+ * complex and real transforms). Overridable via -DBLUESTEIN_MIN_PRIME=...
  */
 #  ifdef FFTPACK_HAS_AVX
 #    ifndef BLUESTEIN_MIN_PRIME
 #      define BLUESTEIN_MIN_PRIME 29
 #    endif
-#    ifndef RFFT_COMPOSITE_MIN_PRIME
-#      define RFFT_COMPOSITE_MIN_PRIME 47
-#    endif
 #  elif defined(FFTPACK_HAS_SIMD)
 #    ifndef BLUESTEIN_MIN_PRIME
 #      define BLUESTEIN_MIN_PRIME 37
 #    endif
-#    ifndef RFFT_COMPOSITE_MIN_PRIME
-#      define RFFT_COMPOSITE_MIN_PRIME 59
-#    endif
 #  else
 #    ifndef BLUESTEIN_MIN_PRIME
 #      define BLUESTEIN_MIN_PRIME 47
-#    endif
-#    ifndef RFFT_COMPOSITE_MIN_PRIME
-#      define RFFT_COMPOSITE_MIN_PRIME 79
 #    endif
 #  endif
 
 #  if BLUESTEIN_MIN_PRIME < 7
 #    error "BLUESTEIN_MIN_PRIME must be >= 7 (radices 2, 3, 4, 5 are built-in)"
 #  endif
+
+/* Smallest 5-smooth integer (2^a * 3^b * 5^c) >= target */
+static inline int fftpack_next_smooth5(int target) {
+  if (target <= 1)
+    return 1;
+
+  int best = 0;
+  for (int p5 = 1; ; p5 *= 5) {
+    for (int p3 = p5; ; p3 *= 3) {
+      int m = p3;
+      while (m < target) {
+        if (m > INT32_MAX / 2)
+          break;
+        m <<= 1;
+      }
+      if (m >= target && (best == 0 || m < best))
+        best = m;
+      if (p3 >= target || p3 > INT32_MAX / 3)
+        break;
+    }
+    if (p5 >= target || p5 > INT32_MAX / 5)
+      break;
+  }
+  return best;
+}
+
+/* Largest prime factor >= BLUESTEIN_MIN_PRIME in sorted ifac, or 0 if none */
+static inline int fftpack_bluestein_max_prime(const int *ifac) {
+  int nf = ifac[1];
+  if (nf <= 0)
+    return 0;
+  int last_ip = ifac[nf + 1];
+  return (last_ip >= BLUESTEIN_MIN_PRIME) ? last_ip : 0;
+}
 
 /* Rounds a float count up to a multiple of 8 (32 bytes) for SIMD alignment */
 static inline size_t fftpack_round8(size_t count) {
@@ -202,6 +226,11 @@ static inline size_t fftpack_blue_prime_floats(int ip, int m) {
   return fftpack_round8(raw);
 }
 
+void fftpack_blue_init_tables(int *ifac, float *blue_scratch,
+                              float *prime_tables);
+void fftpack_blue_exec_inplace(int ip, float *a_buf, float *inner_ch,
+                               const float *chirp, const float *kernel_fft,
+                               float *wa_m, const int *ifac_m, float isign);
 void fftpack_cfftf_real_prime(int n, float * FFTPACK_RESTRICT r,
                               float * FFTPACK_RESTRICT wsave,
                               const int * FFTPACK_RESTRICT ifac);

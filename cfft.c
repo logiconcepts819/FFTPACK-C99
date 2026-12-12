@@ -27,42 +27,6 @@
 static void cfftf1(int n, float *c, float *ch, float *wa,
                    const int *ifac, float isign);
 
-#ifndef FFTPACK_NO_BLUESTEIN
-/* Smallest 5-smooth integer (2^a * 3^b * 5^c) >= target */
-static int next_smooth5(int target) {
-  if (target <= 1)
-    return 1;
-
-  int best = 0;
-  for (int p5 = 1; ; p5 *= 5) {
-    for (int p3 = p5; ; p3 *= 3) {
-      int m = p3;
-      while (m < target) {
-        if (m > INT32_MAX / 2)
-          break;
-        m <<= 1;
-      }
-      if (m >= target && (best == 0 || m < best))
-        best = m;
-      if (p3 >= target || p3 > INT32_MAX / 3)
-        break;
-    }
-    if (p5 >= target || p5 > INT32_MAX / 5)
-      break;
-  }
-  return best;
-}
-
-/* Largest prime factor >= BLUESTEIN_MIN_PRIME in sorted ifac, or 0 if none */
-static inline int bluestein_max_prime(const int *ifac) {
-  int nf = ifac[1];
-  if (nf <= 0)
-    return 0;
-  int last_ip = ifac[nf + 1];
-  return (last_ip >= BLUESTEIN_MIN_PRIME) ? last_ip : 0;
-}
-#endif
-
 static void cffti1(int n, float *wa, int *ifac) {
   static const int ntryh[4] = { 3, 4, 2, 5 };
   static const double tpi = 6.28318530717958647692528676655900577;
@@ -121,7 +85,7 @@ FFTPACK_API size_t fftpack_cffti_wsave_len(int n) {
       d = nl;
     if (nl % d == 0) {
       if (d >= BLUESTEIN_MIN_PRIME) {
-        int m = next_smooth5(2 * d - 1);
+        int m = fftpack_next_smooth5(2 * d - 1);
         if (d > p_max)
           p_max = d;
         per_prime_floats += fftpack_blue_prime_floats(d, m);
@@ -134,7 +98,7 @@ FFTPACK_API size_t fftpack_cffti_wsave_len(int n) {
   if (p_max == 0)
     return (size_t)(4 * n);
 
-  int m_max = next_smooth5(2 * p_max - 1);
+  int m_max = fftpack_next_smooth5(2 * p_max - 1);
   size_t scratch = fftpack_blue_scratch_floats(m_max);
   if (p_max == n)
     return scratch + per_prime_floats;
@@ -193,35 +157,16 @@ static void bluestein_init_prime(int ip, int m, float *chirp,
     kernel_fft[k] = a_buf[k] * inv_m;
   }
 }
-#endif
-
-FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac) {
-  if (n <= 1 || n > FFTPACK_MAX_N)
-    return;
-
-  float *wa = wsave + 2 * n;
-  cffti1(n, wa, ifac);
-
-#ifndef FFTPACK_NO_BLUESTEIN
-  int p_max = bluestein_max_prime(ifac);
-  if (p_max == 0)
-    return;
-
+void fftpack_blue_init_tables(int *ifac, float *blue_scratch,
+                              float *prime_tables) {
   int nf = ifac[1];
-  int m_max = next_smooth5(2 * p_max - 1);
-  ifac[FFTPACK_IFAC_MMAX_SLOT] = m_max;
-
-  size_t wa_len = (nf == 1) ? 0u : fftpack_round8((size_t)(2 * (n - p_max)));
-  float *blue_scratch = (nf == 1) ? wsave : (wsave + 2 * n + wa_len);
-  float *prime_tables = blue_scratch + fftpack_blue_scratch_floats(m_max);
-
   size_t offset = 0;
   int prev_ip = 0;
   int blue_idx = 0;
   for (int k = 0; k < nf; k++) {
     int ip = ifac[k + 2];
     if (ip >= BLUESTEIN_MIN_PRIME && ip != prev_ip) {
-      int m = next_smooth5(2 * ip - 1);
+      int m = fftpack_next_smooth5(2 * ip - 1);
       blue_idx++;
       int *ifac_m = FFTPACK_IFAC_SUB(ifac, blue_idx);
 
@@ -237,6 +182,30 @@ FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac) {
       prev_ip = ip;
     }
   }
+}
+#endif
+
+FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac) {
+  if (n <= 1 || n > FFTPACK_MAX_N)
+    return;
+
+  float *wa = wsave + 2 * n;
+  cffti1(n, wa, ifac);
+
+#ifndef FFTPACK_NO_BLUESTEIN
+  int p_max = fftpack_bluestein_max_prime(ifac);
+  if (p_max == 0)
+    return;
+
+  int nf = ifac[1];
+  int m_max = fftpack_next_smooth5(2 * p_max - 1);
+  ifac[FFTPACK_IFAC_MMAX_SLOT] = m_max;
+
+  size_t wa_len = (nf == 1) ? 0u : fftpack_round8((size_t)(2 * (n - p_max)));
+  float *blue_scratch = (nf == 1) ? wsave : (wsave + 2 * n + wa_len);
+  float *prime_tables = blue_scratch + fftpack_blue_scratch_floats(m_max);
+
+  fftpack_blue_init_tables(ifac, blue_scratch, prime_tables);
 #endif
 }
 
@@ -1429,6 +1398,21 @@ static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
   *nac = 1;
 }
 
+/* In-place length-ip complex Bluestein DFT on aligned a_buf[0..2*m-1] */
+void fftpack_blue_exec_inplace(int ip, float *a_buf, float *inner_ch,
+                               const float *chirp, const float *kernel_fft,
+                               float *wa_m, const int *ifac_m, float isign) {
+  int m = ifac_m[0];
+  bluestein_cmul_chirp_isign(a_buf, a_buf, chirp, ip, isign);
+  memset(a_buf + 2 * ip, 0, (size_t)(2 * (m - ip)) * sizeof(float));
+
+  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
+  bluestein_cmul_kernel_isign(a_buf, kernel_fft, m, isign);
+  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
+
+  bluestein_cmul_chirp_isign(a_buf, a_buf, chirp, ip, isign);
+}
+
 /* Direct in-place Bluestein complex FFT for pure prime n >= BLUESTEIN_MIN */
 static void cfftf_bluestein_prime(int n, float *c, float *wsave,
                                   const int *ifac, float isign) {
@@ -1464,7 +1448,7 @@ static void cfftf1(int n, float *c, float *ch, float *wa,
   int k1, l2, ip, ido, idot, idl1, ix2, ix3, ix4, nac;
 
 #ifndef FFTPACK_NO_BLUESTEIN
-  int p_max = bluestein_max_prime(ifac);
+  int p_max = fftpack_bluestein_max_prime(ifac);
   float *blue_scratch = NULL;
   float *prime_tables = NULL;
   size_t prime_offset = 0;

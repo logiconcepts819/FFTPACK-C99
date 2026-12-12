@@ -90,9 +90,7 @@ extern "C" {
  *     wsave buffers (ifac is read-only after *i() and safe to share).
  *   - When all prime factors of the underlying transform length are below
  *     BLUESTEIN_MIN_PRIME (29 with AVX, 37 with 128-bit SIMD, 47 in scalar
- *     mode) — or below RFFT_COMPOSITE_MIN_PRIME (47 with AVX, 59 with
- *     128-bit SIMD, 79 in scalar mode) for odd composite real transforms —
- *     these return the classic FFTPACK sizes.
+ *     mode), these return the classic FFTPACK sizes.
  *   - When Bluestein dispatch is active, these include the precomputed
  *     chirp/kernel tables plus Bluestein scratch space.
  */

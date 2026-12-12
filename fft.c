@@ -32,9 +32,9 @@
 
 typedef enum {
   RFFT_MODE_CLASSIC = 0,     /* Classic FFTPACK (no Bluestein) */
-  RFFT_MODE_EVEN_BLUESTEIN,  /* Even n: half-length complex FFT of n / 2 */
+  RFFT_MODE_EVEN_BLUESTEIN,  /* Even n: in-place half-length complex FFT */
   RFFT_MODE_ODD_PRIME,       /* Odd prime n >= BLUESTEIN_MIN_PRIME: in-place */
-  RFFT_MODE_ODD_COMPOSITE    /* Odd composite, factor >= RFFT_COMPOSITE_MIN */
+  RFFT_MODE_ODD_COMPOSITE    /* Odd composite: native dradfg/dradbg Bluestein */
 } rfft_bluestein_mode_t;
 
 static rfft_bluestein_mode_t rfft_bluestein_mode(int n) {
@@ -68,17 +68,12 @@ static rfft_bluestein_mode_t rfft_bluestein_mode(int n) {
   while (nl % 5 == 0) { nl /= 5; is_composite = 1; }
 
   for (int d = 7; nl > 1; d += 2) {
-    if (d * d > nl) {
-      if (!is_composite)
-        return (nl >= BLUESTEIN_MIN_PRIME) ? RFFT_MODE_ODD_PRIME
-                                           : RFFT_MODE_CLASSIC;
+    if (d * d > nl)
       d = nl;
-    }
     if (nl % d == 0) {
       if (d < nl)
         is_composite = 1;
-      int min_p = is_composite ? RFFT_COMPOSITE_MIN_PRIME : BLUESTEIN_MIN_PRIME;
-      if (d >= min_p)
+      if (d >= BLUESTEIN_MIN_PRIME)
         return is_composite ? RFFT_MODE_ODD_COMPOSITE : RFFT_MODE_ODD_PRIME;
       while (nl % d == 0)
         nl /= d;
@@ -96,10 +91,55 @@ static inline rfft_bluestein_mode_t rfft_bluestein_mode_ifac(int n,
   if (nf == 1) {
     return (n >= BLUESTEIN_MIN_PRIME) ? RFFT_MODE_ODD_PRIME : RFFT_MODE_CLASSIC;
   }
-  if (nf > 1 && ifac[nf + 1] >= RFFT_COMPOSITE_MIN_PRIME) {
+  if (nf > 1 && ifac[nf + 1] >= BLUESTEIN_MIN_PRIME) {
     return RFFT_MODE_ODD_COMPOSITE;
   }
   return RFFT_MODE_CLASSIC;
+}
+
+static size_t rfft_odd_comp_wsave_len(int n) {
+  int nl = n;
+  int p_max = 0;
+  size_t per_prime = 0;
+  while (nl % 3 == 0) nl /= 3;
+  while (nl % 5 == 0) nl /= 5;
+  for (int d = 7; nl > 1; d += 2) {
+    if (d * d > nl)
+      d = nl;
+    if (nl % d == 0) {
+      if (d >= BLUESTEIN_MIN_PRIME) {
+        int m = fftpack_next_smooth5(2 * d - 1);
+        if (d > p_max)
+          p_max = d;
+        per_prime += fftpack_blue_prime_floats(d, m);
+      }
+      while (nl % d == 0)
+        nl /= d;
+    }
+  }
+  int m_max = fftpack_next_smooth5(2 * p_max - 1);
+  size_t wa_len = fftpack_round8((size_t)(n - p_max));
+  return (size_t)n + wa_len + fftpack_blue_scratch_floats(m_max) + per_prime;
+}
+
+static size_t rfft_odd_comp_wsave_len_ifac(int n, const int *ifac) {
+  int nf = ifac[1];
+  int p_max = ifac[nf + 1];
+  int m_max = ifac[FFTPACK_IFAC_MMAX_SLOT];
+  size_t per_prime = 0;
+  int prev_ip = 0;
+  int blue_idx = 0;
+  for (int k = 0; k < nf; k++) {
+    int ip = ifac[k + 2];
+    if (ip >= BLUESTEIN_MIN_PRIME && ip != prev_ip) {
+      blue_idx++;
+      int m = FFTPACK_IFAC_SUB(ifac, blue_idx)[0];
+      per_prime += fftpack_blue_prime_floats(ip, m);
+      prev_ip = ip;
+    }
+  }
+  size_t wa_len = fftpack_round8((size_t)(n - p_max));
+  return (size_t)n + wa_len + fftpack_blue_scratch_floats(m_max) + per_prime;
 }
 
 static size_t cffti_wsave_len_ifac(int n, const int *ifac) {
@@ -175,12 +215,11 @@ FFTPACK_API size_t fftpack_drffti_wsave_len(int n) {
 #ifndef FFTPACK_NO_BLUESTEIN
   switch (rfft_bluestein_mode(n)) {
   case RFFT_MODE_EVEN_BLUESTEIN:
-    return (size_t)n + (size_t)(2 * ((n / 2) / 2)) +
-           fftpack_cffti_wsave_len(n / 2);
+    return (size_t)(2 * ((n / 2) / 2)) + fftpack_cffti_wsave_len(n / 2);
   case RFFT_MODE_ODD_PRIME:
     return fftpack_cffti_wsave_len(n);
   case RFFT_MODE_ODD_COMPOSITE:
-    return (size_t)(2 * n) + fftpack_cffti_wsave_len(n);
+    return rfft_odd_comp_wsave_len(n);
   case RFFT_MODE_CLASSIC:
     break;
   }
@@ -197,12 +236,11 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac) {
 #else
   switch (rfft_bluestein_mode_ifac(n, ifac)) {
   case RFFT_MODE_EVEN_BLUESTEIN:
-    return (size_t)n + (size_t)(2 * ((n / 2) / 2)) +
-           cffti_wsave_len_ifac(n / 2, ifac);
+    return (size_t)(2 * ((n / 2) / 2)) + cffti_wsave_len_ifac(n / 2, ifac);
   case RFFT_MODE_ODD_PRIME:
     return cffti_wsave_len_ifac(n, ifac);
   case RFFT_MODE_ODD_COMPOSITE:
-    return (size_t)(2 * n) + cffti_wsave_len_ifac(n, ifac);
+    return rfft_odd_comp_wsave_len_ifac(n, ifac);
   case RFFT_MODE_CLASSIC:
     break;
   }
@@ -219,21 +257,29 @@ FFTPACK_API void fftpack_drffti(int n, float *wsave, int *ifac) {
     static const double pi = 3.14159265358979323846264338327950288;
     int k = n / 2;
     int half_k = k / 2;
-    float *wa_half = wsave + n;
+    fftpack_cffti(k, wsave, ifac);
+    float *wa_half = wsave + cffti_wsave_len_ifac(k, ifac);
     for (int m = 1; m <= half_k; m++) {
       double angle = pi * (double)m / (double)k;
       wa_half[2 * (m - 1)]     = (float)cos(angle);
       wa_half[2 * (m - 1) + 1] = (float)sin(angle);
     }
-    fftpack_cffti(k, wa_half + 2 * half_k, ifac);
     return;
   }
   case RFFT_MODE_ODD_PRIME:
     fftpack_cffti(n, wsave, ifac);
     return;
-  case RFFT_MODE_ODD_COMPOSITE:
-    fftpack_cffti(n, wsave + 2 * n, ifac);
+  case RFFT_MODE_ODD_COMPOSITE: {
+    float *wa = wsave + n;
+    drfti1(n, wa, ifac);
+    int p_max = fftpack_bluestein_max_prime(ifac);
+    int m_max = fftpack_next_smooth5(2 * p_max - 1);
+    ifac[FFTPACK_IFAC_MMAX_SLOT] = m_max;
+    float *blue_scratch = wa + fftpack_round8((size_t)(n - p_max));
+    float *prime_tables = blue_scratch + fftpack_blue_scratch_floats(m_max);
+    fftpack_blue_init_tables(ifac, blue_scratch, prime_tables);
     return;
+  }
   case RFFT_MODE_CLASSIC:
     break;
   }
@@ -1445,6 +1491,142 @@ static void dradfg(int ido, int ip, int l1, int idl1,
   }
 }
 
+#ifndef FFTPACK_NO_BLUESTEIN
+/*
+ * Lookup table for up to 6 distinct Bluestein primes inside drftf1/drftb1
+ * (drftf1 traverses factors in reverse order, drftb1 in forward order).
+ */
+typedef struct {
+  int ip[6];
+  int bidx[6];
+  size_t off[6];
+  int count;
+} rfft_blue_map_t;
+
+static void rfft_blue_map_build(const int *ifac, rfft_blue_map_t *map) {
+  int nf = ifac[1];
+  int prev_ip = 0;
+  int bidx = 0;
+  size_t off = 0;
+  map->count = 0;
+  for (int k = 0; k < nf; k++) {
+    int ip = ifac[k + 2];
+    if (ip >= BLUESTEIN_MIN_PRIME && ip != prev_ip) {
+      bidx++;
+      int m = FFTPACK_IFAC_SUB(ifac, bidx)[0];
+      int idx = map->count++;
+      map->ip[idx]   = ip;
+      map->bidx[idx] = bidx;
+      map->off[idx]  = off;
+      off += fftpack_blue_prime_floats(ip, m);
+      prev_ip = ip;
+    }
+  }
+}
+
+static inline int rfft_blue_map_find(const rfft_blue_map_t *map, int ip) {
+  for (int i = 0; i < map->count; i++) {
+    if (map->ip[i] == ip)
+      return i;
+  }
+  return 0;
+}
+
+/* Native Hermitian-aware forward Bluestein stage for odd prime ip inside
+   drftf1: pairs 2 real DC columns per complex Bluestein FFT and transforms
+   only the (ido - 1)/2 non-conjugate interior complex pairs. */
+static void dradfg_bluestein(int ido, int ip, int l1,
+                             const float * FFTPACK_RESTRICT in,
+                             float * FFTPACK_RESTRICT out,
+                             const float * FFTPACK_RESTRICT wa,
+                             const float * FFTPACK_RESTRICT chirp,
+                             const float * FFTPACK_RESTRICT kernel_fft,
+                             float * FFTPACK_RESTRICT blue_scratch,
+                             float * FFTPACK_RESTRICT wa_m,
+                             const int * FFTPACK_RESTRICT ifac_m) {
+  int idl1 = ido * l1;
+  int t10  = ip * ido;
+  int half = (ip - 1) / 2;
+  int m    = ifac_m[0];
+  float *a_buf    = fftpack_align32(blue_scratch);
+  float *inner_ch = a_buf + 2 * m;
+
+  /* 1. DC (i = 0): pair adjacent real columns (k, k + 1) into 1 complex FFT */
+  int k = 0;
+  for (; k <= l1 - 2; k += 2) {
+    const float *in0 = in + k * ido;
+    const float *in1 = in + (k + 1) * ido;
+    for (int j = 0; j < ip; j++) {
+      a_buf[2 * j]     = in0[j * idl1];
+      a_buf[2 * j + 1] = in1[j * idl1];
+    }
+    fftpack_blue_exec_inplace(ip, a_buf, inner_ch, chirp, kernel_fft,
+                              wa_m, ifac_m, -1.0f);
+    float *o0 = out + k * t10;
+    float *o1 = out + (k + 1) * t10;
+    o0[0] = a_buf[0];
+    o1[0] = a_buf[1];
+    for (int l = 1; l <= half; l++) {
+      int lc = ip - l;
+      float ra = a_buf[2 * l],  ia = a_buf[2 * l + 1];
+      float rb = a_buf[2 * lc], ib = a_buf[2 * lc + 1];
+      int pos = 2 * l * ido;
+      o0[pos - 1] = 0.5f * (ra + rb);
+      o0[pos]     = 0.5f * (ia - ib);
+      o1[pos - 1] = 0.5f * (ia + ib);
+      o1[pos]     = 0.5f * (rb - ra);
+    }
+  }
+  if (k < l1) {
+    const float *in0 = in + k * ido;
+    for (int j = 0; j < ip; j++) {
+      a_buf[2 * j]     = in0[j * idl1];
+      a_buf[2 * j + 1] = 0.0f;
+    }
+    fftpack_blue_exec_inplace(ip, a_buf, inner_ch, chirp, kernel_fft,
+                              wa_m, ifac_m, -1.0f);
+    float *o0 = out + k * t10;
+    o0[0] = a_buf[0];
+    for (int l = 1; l <= half; l++) {
+      int pos = 2 * l * ido;
+      o0[pos - 1] = a_buf[2 * l];
+      o0[pos]     = a_buf[2 * l + 1];
+    }
+  }
+
+  if (ido == 1)
+    return;
+
+  /* 2. Complex interior pairs i = 2, 4, ..., ido - 1 (odd ido) */
+  for (k = 0; k < l1; k++) {
+    const float *ik_in = in + k * ido;
+    float *ok = out + k * t10;
+    for (int i = 2; i < ido; i += 2) {
+      int ic = ido - i;
+      a_buf[0] = ik_in[i - 1];
+      a_buf[1] = ik_in[i];
+      for (int j = 1; j < ip; j++) {
+        const float *cr = ik_in + i - 1 + j * idl1;
+        const float *wj = wa + (j - 1) * ido + i - 2;
+        a_buf[2 * j]     = cr[0] * wj[0] + cr[1] * wj[1];
+        a_buf[2 * j + 1] = cr[1] * wj[0] - cr[0] * wj[1];
+      }
+      fftpack_blue_exec_inplace(ip, a_buf, inner_ch, chirp, kernel_fft,
+                                wa_m, ifac_m, -1.0f);
+      ok[i - 1] = a_buf[0];
+      ok[i]     = a_buf[1];
+      for (int l = 1; l <= half; l++) {
+        int lc = ip - l;
+        ok[2 * l * ido + i - 1]        = a_buf[2 * l];
+        ok[2 * l * ido + i]            = a_buf[2 * l + 1];
+        ok[(2 * l - 1) * ido + ic - 1] = a_buf[2 * lc];
+        ok[(2 * l - 1) * ido + ic]     = -a_buf[2 * lc + 1];
+      }
+    }
+  }
+}
+#endif
+
 static inline void drftf1(int n, float * FFTPACK_RESTRICT c,
                           float * FFTPACK_RESTRICT ch,
                           float * FFTPACK_RESTRICT wa, const int *ifac) {
@@ -1456,6 +1638,19 @@ static inline void drftf1(int n, float * FFTPACK_RESTRICT c,
   na = 1;
   l2 = n;
   iw = n;
+
+#ifndef FFTPACK_NO_BLUESTEIN
+  int p_max = fftpack_bluestein_max_prime(ifac);
+  float *blue_scratch = NULL;
+  float *prime_tables = NULL;
+  rfft_blue_map_t bmap;
+  if (p_max > 0) {
+    int m_max    = ifac[FFTPACK_IFAC_MMAX_SLOT];
+    blue_scratch = wa + fftpack_round8((size_t)(n - p_max));
+    prime_tables = blue_scratch + fftpack_blue_scratch_floats(m_max);
+    rfft_blue_map_build(ifac, &bmap);
+  }
+#endif
 
   for (k1 = 0; k1 < nf; k1++) {
     kh = nf - k1;
@@ -1504,15 +1699,34 @@ static inline void drftf1(int n, float * FFTPACK_RESTRICT c,
       break;
 
     default:
-      if (ido == 1)
-        na = 1 - na;
-      if (na != 0) {
-        dradfg(ido, ip, l1, idl1, ch, c, wa + iw - 1);
-        na = 0;
+#ifndef FFTPACK_NO_BLUESTEIN
+      if (ip >= BLUESTEIN_MIN_PRIME) {
+        int slot = rfft_blue_map_find(&bmap, ip);
+        const int *ifac_m       = FFTPACK_IFAC_SUB(ifac, bmap.bidx[slot]);
+        int m                   = ifac_m[0];
+        float *wa_m             = prime_tables + bmap.off[slot];
+        const float *kernel_fft = wa_m + 2 * m;
+        const float *chirp      = kernel_fft + 2 * (m / 2 + 1);
+        if (na != 0)
+          dradfg_bluestein(ido, ip, l1, ch, c, wa + iw - 1, chirp,
+                           kernel_fft, blue_scratch, wa_m, ifac_m);
+        else
+          dradfg_bluestein(ido, ip, l1, c, ch, wa + iw - 1, chirp,
+                           kernel_fft, blue_scratch, wa_m, ifac_m);
       } else {
-        dradfg(ido, ip, l1, idl1, c, ch, wa + iw - 1);
-        na = 1;
+#endif
+        if (ido == 1)
+          na = 1 - na;
+        if (na != 0) {
+          dradfg(ido, ip, l1, idl1, ch, c, wa + iw - 1);
+          na = 0;
+        } else {
+          dradfg(ido, ip, l1, idl1, c, ch, wa + iw - 1);
+          na = 1;
+        }
+#ifndef FFTPACK_NO_BLUESTEIN
       }
+#endif
       break;
     }
 
@@ -1529,14 +1743,10 @@ static inline void drftf1(int n, float * FFTPACK_RESTRICT c,
 static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
   int k = n / 2;
   int half_k = k / 2;
-  float *c       = wsave;
-  float *wa_half = wsave + n;
-  memcpy(c, r, (size_t)n * sizeof(float));
-  fftpack_cfftf(k, c, wa_half + 2 * half_k, ifac);
+  float *wa_half = wsave + cffti_wsave_len_ifac(k, ifac);
+  fftpack_cfftf(k, r, wsave, ifac);
 
-  float z0_re = c[0], z0_im = c[1];
-  r[0]     = z0_re + z0_im;
-  r[n - 1] = z0_re - z0_im;
+  float z0_re = r[0], z0_im = r[1];
 
   int m = 1;
 #ifdef FFTPACK_HAS_AVX
@@ -1546,8 +1756,8 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     for (; m <= m_simd_max8; m += 8) {
       int mc_base = k - (m + 7);
       v8f a_r, a_i, b_r, b_i, w_r, w_i;
-      v8f_deinterleave_blk(c + 2 * m, &a_r, &a_i);
-      v8f_deinterleave_rev_blk(c + 2 * mc_base, &b_r, &b_i);
+      v8f_deinterleave_blk(r + 2 * m, &a_r, &a_i);
+      v8f_deinterleave_rev_blk(r + 2 * mc_base, &b_r, &b_i);
       v8f_deinterleave_blk(wa_half + 2 * (m - 1), &w_r, &w_i);
 
       v8f sum_r  = v8f_mul(vhalf8, v8f_add(a_r, b_r));
@@ -1560,7 +1770,7 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
 
       v8f_interleave_store_blk(r + 2 * m - 1,
           v8f_add(sum_r, tw_r), v8f_add(diff_i, tw_i));
-      v8f_interleave_store_rev_blk(r + 2 * mc_base - 1,
+      v8f_interleave_store_rev_blk(r + 2 * mc_base,
           v8f_sub(sum_r, tw_r), v8f_sub(tw_i, diff_i));
     }
   }
@@ -1572,8 +1782,8 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     for (; m <= m_simd_max; m += 4) {
       int mc_base = k - (m + 3);
       v4f a_r, a_i, b_r, b_i, w_r, w_i;
-      v4f_deinterleave(c + 2 * m, &a_r, &a_i);
-      v4f_deinterleave_rev(c + 2 * mc_base, &b_r, &b_i);
+      v4f_deinterleave(r + 2 * m, &a_r, &a_i);
+      v4f_deinterleave_rev(r + 2 * mc_base, &b_r, &b_i);
       v4f_deinterleave(wa_half + 2 * (m - 1), &w_r, &w_i);
 
       v4f sum_r  = v4f_mul(vhalf, v4f_add(a_r, b_r));
@@ -1586,15 +1796,15 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
 
       v4f_interleave_store(r + 2 * m - 1,
           v4f_add(sum_r, tw_r), v4f_add(diff_i, tw_i));
-      v4f_interleave_store_rev(r + 2 * mc_base - 1,
+      v4f_interleave_store_rev(r + 2 * mc_base,
           v4f_sub(sum_r, tw_r), v4f_sub(tw_i, diff_i));
     }
   }
 #endif
   for (; m <= half_k; m++) {
     int mc = k - m;
-    float a_re = c[2 * m],  a_im = c[2 * m + 1];
-    float b_re = c[2 * mc], b_im = c[2 * mc + 1];
+    float a_re = r[2 * m],  a_im = r[2 * m + 1];
+    float b_re = r[2 * mc], b_im = r[2 * mc + 1];
 
     float sum_re  = 0.5f * (a_re + b_re);
     float sum_im  = 0.5f * (a_im + b_im);
@@ -1610,39 +1820,19 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     r[2 * m]     = diff_im + tw_im;
 
     if (m < mc) {
-      r[2 * mc - 1] = sum_re - tw_re;
-      r[2 * mc]     = -diff_im + tw_im;
+      r[2 * mc]     = sum_re - tw_re;
+      r[2 * mc + 1] = -diff_im + tw_im;
     }
   }
-}
 
-static void drfftf_odd_composite(int n, float *r, float *wsave, int *ifac) {
-  float *c = wsave;
-  int j = 0;
-#ifdef FFTPACK_HAS_AVX
-  {
-    v8f vzero8 = v8f_set1(0.0f);
-    for (; j <= n - 8; j += 8) {
-      v8f_interleave_store(c + 2 * j, v8f_loadu(r + j), vzero8);
-    }
-  }
-#endif
-#ifdef FFTPACK_HAS_SIMD
-  {
-    v4f vzero = v4f_set1(0.0f);
-    for (; j <= n - 4; j += 4) {
-      v4f_interleave_store(c + 2 * j, v4f_loadu(r + j), vzero);
-    }
-  }
-#endif
-  for (; j < n; j++) {
-    c[2 * j]     = r[j];
-    c[2 * j + 1] = 0.0f;
-  }
-  fftpack_cfftf(n, c, wsave + 2 * n, ifac);
+  int right_start = 2 * (half_k + 1);
+  int right_count = n - right_start;
+  if (right_count > 0)
+    memmove(r + right_start - 1, r + right_start,
+            (size_t)right_count * sizeof(float));
 
-  r[0] = c[0];
-  memcpy(r + 1, c + 2, (size_t)(n - 1) * sizeof(float));
+  r[0]     = z0_re + z0_im;
+  r[n - 1] = z0_re - z0_im;
 }
 #endif
 
@@ -1658,8 +1848,6 @@ FFTPACK_API void fftpack_drfftf(int n, float *r, float *wsave, int *ifac) {
     fftpack_cfftf_real_prime(n, r, wsave, ifac);
     return;
   case RFFT_MODE_ODD_COMPOSITE:
-    drfftf_odd_composite(n, r, wsave, ifac);
-    return;
   case RFFT_MODE_CLASSIC:
     break;
   }
@@ -2973,6 +3161,107 @@ static void dradbg(int ido, int ip, int l1, int idl1,
   }
 }
 
+#ifndef FFTPACK_NO_BLUESTEIN
+/* Native Hermitian-aware backward Bluestein stage for odd prime ip inside
+   drftb1: pairs 2 real DC columns per complex Bluestein FFT and transforms
+   only the (ido - 1)/2 non-conjugate interior complex pairs. */
+static void dradbg_bluestein(int ido, int ip, int l1,
+                             const float * FFTPACK_RESTRICT in,
+                             float * FFTPACK_RESTRICT out,
+                             const float * FFTPACK_RESTRICT wa,
+                             const float * FFTPACK_RESTRICT chirp,
+                             const float * FFTPACK_RESTRICT kernel_fft,
+                             float * FFTPACK_RESTRICT blue_scratch,
+                             float * FFTPACK_RESTRICT wa_m,
+                             const int * FFTPACK_RESTRICT ifac_m) {
+  int idl1 = ido * l1;
+  int t10  = ip * ido;
+  int half = (ip - 1) / 2;
+  int m    = ifac_m[0];
+  float *a_buf    = fftpack_align32(blue_scratch);
+  float *inner_ch = a_buf + 2 * m;
+
+  /* 1. DC (i = 0): pair adjacent Hermitian spectra (k, k + 1) */
+  int k = 0;
+  for (; k <= l1 - 2; k += 2) {
+    const float *in0 = in + k * t10;
+    const float *in1 = in + (k + 1) * t10;
+    a_buf[0] = in0[0];
+    a_buf[1] = in1[0];
+    for (int l = 1; l <= half; l++) {
+      int lc = ip - l;
+      int pos = 2 * l * ido;
+      float r0 = in0[pos - 1], i0 = in0[pos];
+      float r1 = in1[pos - 1], i1 = in1[pos];
+      a_buf[2 * l]      = r0 - i1;
+      a_buf[2 * l + 1]  = i0 + r1;
+      a_buf[2 * lc]     = r0 + i1;
+      a_buf[2 * lc + 1] = r1 - i0;
+    }
+    fftpack_blue_exec_inplace(ip, a_buf, inner_ch, chirp, kernel_fft,
+                              wa_m, ifac_m, +1.0f);
+    float *o0 = out + k * ido;
+    float *o1 = out + (k + 1) * ido;
+    for (int j = 0; j < ip; j++) {
+      o0[j * idl1] = a_buf[2 * j];
+      o1[j * idl1] = a_buf[2 * j + 1];
+    }
+  }
+  if (k < l1) {
+    const float *in0 = in + k * t10;
+    a_buf[0] = in0[0];
+    a_buf[1] = 0.0f;
+    for (int l = 1; l <= half; l++) {
+      int lc = ip - l;
+      int pos = 2 * l * ido;
+      float r0 = in0[pos - 1], i0 = in0[pos];
+      a_buf[2 * l]      = r0;
+      a_buf[2 * l + 1]  = i0;
+      a_buf[2 * lc]     = r0;
+      a_buf[2 * lc + 1] = -i0;
+    }
+    fftpack_blue_exec_inplace(ip, a_buf, inner_ch, chirp, kernel_fft,
+                              wa_m, ifac_m, +1.0f);
+    float *o0 = out + k * ido;
+    for (int j = 0; j < ip; j++) {
+      o0[j * idl1] = a_buf[2 * j];
+    }
+  }
+
+  if (ido == 1)
+    return;
+
+  /* 2. Complex interior pairs i = 2, 4, ..., ido - 1 (odd ido) */
+  for (k = 0; k < l1; k++) {
+    const float *ik_in = in + k * t10;
+    float *ok = out + k * ido;
+    for (int i = 2; i < ido; i += 2) {
+      int ic = ido - i;
+      a_buf[0] = ik_in[i - 1];
+      a_buf[1] = ik_in[i];
+      for (int l = 1; l <= half; l++) {
+        int lc = ip - l;
+        a_buf[2 * l]      = ik_in[2 * l * ido + i - 1];
+        a_buf[2 * l + 1]  = ik_in[2 * l * ido + i];
+        a_buf[2 * lc]     = ik_in[(2 * l - 1) * ido + ic - 1];
+        a_buf[2 * lc + 1] = -ik_in[(2 * l - 1) * ido + ic];
+      }
+      fftpack_blue_exec_inplace(ip, a_buf, inner_ch, chirp, kernel_fft,
+                                wa_m, ifac_m, +1.0f);
+      ok[i - 1] = a_buf[0];
+      ok[i]     = a_buf[1];
+      for (int j = 1; j < ip; j++) {
+        float zr = a_buf[2 * j], zi = a_buf[2 * j + 1];
+        const float *wj = wa + (j - 1) * ido + i - 2;
+        float *dst = ok + i - 1 + j * idl1;
+        dst[0] = wj[0] * zr - wj[1] * zi;
+        dst[1] = wj[0] * zi + wj[1] * zr;
+      }
+    }
+  }
+}
+#endif
+
 static inline void drftb1(int n, float * FFTPACK_RESTRICT c,
                           float * FFTPACK_RESTRICT ch,
                           float * FFTPACK_RESTRICT wa, const int *ifac) {
@@ -2984,6 +3273,19 @@ static inline void drftb1(int n, float * FFTPACK_RESTRICT c,
   na = 0;
   l1 = 1;
   iw = 1;
+
+#ifndef FFTPACK_NO_BLUESTEIN
+  int p_max = fftpack_bluestein_max_prime(ifac);
+  float *blue_scratch = NULL;
+  float *prime_tables = NULL;
+  rfft_blue_map_t bmap;
+  if (p_max > 0) {
+    int m_max    = ifac[FFTPACK_IFAC_MMAX_SLOT];
+    blue_scratch = wa + fftpack_round8((size_t)(n - p_max));
+    prime_tables = blue_scratch + fftpack_blue_scratch_floats(m_max);
+    rfft_blue_map_build(ifac, &bmap);
+  }
+#endif
 
   for (k1 = 0; k1 < nf; k1++) {
     ip = ifac[k1 + 2];
@@ -3033,12 +3335,32 @@ static inline void drftb1(int n, float * FFTPACK_RESTRICT c,
       break;
 
     default:
-      if (na != 0)
-        dradbg(ido, ip, l1, idl1, ch, c, wa + iw - 1);
-      else
-        dradbg(ido, ip, l1, idl1, c, ch, wa + iw - 1);
-      if (ido == 1)
+#ifndef FFTPACK_NO_BLUESTEIN
+      if (ip >= BLUESTEIN_MIN_PRIME) {
+        int slot = rfft_blue_map_find(&bmap, ip);
+        const int *ifac_m       = FFTPACK_IFAC_SUB(ifac, bmap.bidx[slot]);
+        int m                   = ifac_m[0];
+        float *wa_m             = prime_tables + bmap.off[slot];
+        const float *kernel_fft = wa_m + 2 * m;
+        const float *chirp      = kernel_fft + 2 * (m / 2 + 1);
+        if (na != 0)
+          dradbg_bluestein(ido, ip, l1, ch, c, wa + iw - 1, chirp,
+                           kernel_fft, blue_scratch, wa_m, ifac_m);
+        else
+          dradbg_bluestein(ido, ip, l1, c, ch, wa + iw - 1, chirp,
+                           kernel_fft, blue_scratch, wa_m, ifac_m);
         na = 1 - na;
+      } else {
+#endif
+        if (na != 0)
+          dradbg(ido, ip, l1, idl1, ch, c, wa + iw - 1);
+        else
+          dradbg(ido, ip, l1, idl1, c, ch, wa + iw - 1);
+        if (ido == 1)
+          na = 1 - na;
+#ifndef FFTPACK_NO_BLUESTEIN
+      }
+#endif
       break;
     }
 
@@ -3056,11 +3378,12 @@ static inline void drftb1(int n, float * FFTPACK_RESTRICT c,
 static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
   int k = n / 2;
   int half_k = k / 2;
-  float *c       = wsave;
-  float *wa_half = wsave + n;
+  float *wa_half = wsave + cffti_wsave_len_ifac(k, ifac);
 
-  c[0] = r[0] + r[n - 1];
-  c[1] = r[0] - r[n - 1];
+  float r0 = r[0], rn1 = r[n - 1];
+  memmove(r + 2, r + 1, (size_t)(n - 2) * sizeof(float));
+  r[0] = r0 + rn1;
+  r[1] = r0 - rn1;
 
   int m = 1;
 #ifdef FFTPACK_HAS_AVX
@@ -3069,8 +3392,8 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     for (; m <= m_simd_max8; m += 8) {
       int mc_base = k - (m + 7);
       v8f x_r, x_i, xc_r, xc_im_raw, w_r, w_i;
-      v8f_deinterleave_blk(r + 2 * m - 1, &x_r, &x_i);
-      v8f_deinterleave_rev_blk(r + 2 * mc_base - 1, &xc_r, &xc_im_raw);
+      v8f_deinterleave_blk(r + 2 * m, &x_r, &x_i);
+      v8f_deinterleave_rev_blk(r + 2 * mc_base, &xc_r, &xc_im_raw);
       v8f xc_i = v8f_neg(xc_im_raw);
       v8f_deinterleave_blk(wa_half + 2 * (m - 1), &w_r, &w_i);
 
@@ -3082,9 +3405,9 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
       v8f rot_r  = v8f_fnmadd(w_i, odd_i, v8f_mul(w_r, odd_r));
       v8f rot_i  = v8f_fmadd(w_i, odd_r, v8f_mul(w_r, odd_i));
 
-      v8f_interleave_store_blk(c + 2 * m,
+      v8f_interleave_store_blk(r + 2 * m,
           v8f_sub(even_r, rot_i), v8f_add(even_i, rot_r));
-      v8f_interleave_store_rev_blk(c + 2 * mc_base,
+      v8f_interleave_store_rev_blk(r + 2 * mc_base,
           v8f_add(even_r, rot_i), v8f_sub(rot_r, even_i));
     }
   }
@@ -3095,8 +3418,8 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     for (; m <= m_simd_max; m += 4) {
       int mc_base = k - (m + 3);
       v4f x_r, x_i, xc_r, xc_im_raw, w_r, w_i;
-      v4f_deinterleave(r + 2 * m - 1, &x_r, &x_i);
-      v4f_deinterleave_rev(r + 2 * mc_base - 1, &xc_r, &xc_im_raw);
+      v4f_deinterleave(r + 2 * m, &x_r, &x_i);
+      v4f_deinterleave_rev(r + 2 * mc_base, &xc_r, &xc_im_raw);
       v4f xc_i = v4f_neg(xc_im_raw);
       v4f_deinterleave(wa_half + 2 * (m - 1), &w_r, &w_i);
 
@@ -3108,19 +3431,19 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
       v4f rot_r  = v4f_fnmadd(w_i, odd_i, v4f_mul(w_r, odd_r));
       v4f rot_i  = v4f_fmadd(w_i, odd_r, v4f_mul(w_r, odd_i));
 
-      v4f_interleave_store(c + 2 * m,
+      v4f_interleave_store(r + 2 * m,
           v4f_sub(even_r, rot_i), v4f_add(even_i, rot_r));
-      v4f_interleave_store_rev(c + 2 * mc_base,
+      v4f_interleave_store_rev(r + 2 * mc_base,
           v4f_add(even_r, rot_i), v4f_sub(rot_r, even_i));
     }
   }
 #endif
   for (; m <= half_k; m++) {
     int mc = k - m;
-    float x_re  = r[2 * m - 1];
-    float x_im  = r[2 * m];
-    float xc_re = r[2 * mc - 1];
-    float xc_im = -r[2 * mc];
+    float x_re  = r[2 * m];
+    float x_im  = r[2 * m + 1];
+    float xc_re = r[2 * mc];
+    float xc_im = -r[2 * mc + 1];
 
     float even_re = x_re + xc_re;
     float even_im = x_im + xc_im;
@@ -3132,65 +3455,13 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     float rot_re = wr * odd_re - wi * odd_im;
     float rot_im = wr * odd_im + wi * odd_re;
 
-    c[2 * m]      = even_re - rot_im;
-    c[2 * m + 1]  = even_im + rot_re;
-    c[2 * mc]     = even_re + rot_im;
-    c[2 * mc + 1] = -even_im + rot_re;
+    r[2 * m]      = even_re - rot_im;
+    r[2 * m + 1]  = even_im + rot_re;
+    r[2 * mc]     = even_re + rot_im;
+    r[2 * mc + 1] = -even_im + rot_re;
   }
 
-  fftpack_cfftb(k, c, wa_half + 2 * half_k, ifac);
-
-  memcpy(r, c, (size_t)n * sizeof(float));
-}
-
-static void drfftb_odd_composite(int n, float *r, float *wsave, int *ifac) {
-  float *c = wsave;
-  c[0] = r[0];
-  c[1] = 0.0f;
-  int half = (n - 1) / 2;
-  int k = 1;
-#ifdef FFTPACK_HAS_AVX
-  for (; k <= half - 3; k += 4) {
-    v8f vr = v8f_loadu(r + 2 * k - 1);
-    v8f_storeu(c + 2 * k, vr);
-    v8f_storeu(c + 2 * (n - k - 3), v8f_rev_pairs(v8f_conj(vr)));
-  }
-#endif
-#ifdef FFTPACK_HAS_SIMD
-  for (; k <= half - 1; k += 2) {
-    v4f vr = v4f_loadu(r + 2 * k - 1);
-    v4f_storeu(c + 2 * k, vr);
-    v4f_storeu(c + 2 * (n - k - 1), v4f_swap_pairs(v4f_conj(vr)));
-  }
-#endif
-  for (; k <= half; k++) {
-    float re = r[2 * k - 1];
-    float im = r[2 * k];
-    c[2 * k]           = re;
-    c[2 * k + 1]       = im;
-    c[2 * (n - k)]     = re;
-    c[2 * (n - k) + 1] = -im;
-  }
-  fftpack_cfftb(n, c, wsave + 2 * n, ifac);
-
-  int j = 0;
-#ifdef FFTPACK_HAS_AVX
-  for (; j <= n - 8; j += 8) {
-    v8f re, im;
-    v8f_deinterleave(c + 2 * j, &re, &im);
-    v8f_storeu(r + j, re);
-  }
-#endif
-#ifdef FFTPACK_HAS_SIMD
-  for (; j <= n - 4; j += 4) {
-    v4f re, im;
-    v4f_deinterleave(c + 2 * j, &re, &im);
-    v4f_storeu(r + j, re);
-  }
-#endif
-  for (; j < n; j++) {
-    r[j] = c[2 * j];
-  }
+  fftpack_cfftb(k, r, wsave, ifac);
 }
 #endif
 
@@ -3206,8 +3477,6 @@ FFTPACK_API void fftpack_drfftb(int n, float *r, float *wsave, int *ifac) {
     fftpack_cfftb_real_prime(n, r, wsave, ifac);
     return;
   case RFFT_MODE_ODD_COMPOSITE:
-    drfftb_odd_composite(n, r, wsave, ifac);
-    return;
   case RFFT_MODE_CLASSIC:
     break;
   }
