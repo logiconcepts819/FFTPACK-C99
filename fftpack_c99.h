@@ -8,9 +8,9 @@
   function: Public interface for standalone C99 FFTPACK routines
   notes: Based on Paul N. Swarztrauber's public-domain NCAR FFTPACK
          and Christopher "Monty" Montgomery's 1996 OggSquish C port,
-         extended with O(n log n) 5-smooth Bluestein dispatch for large
-         prime factors (>= 29 with AVX, >= 37 with 128-bit SIMD, >= 47 in
-         scalar mode)
+         extended with O(n log n) hybrid 5-smooth Rader and Bluestein
+         dispatch for large prime factors (>= 29 with AVX, >= 31 with
+         128-bit SIMD, >= 47 in scalar mode)
 
  ****************************************************************************/
 
@@ -89,10 +89,11 @@ extern "C" {
  *     execution, so concurrent threads must use separate wsave buffers (ifac
  *     is read-only after *i() and safe to share).
  *   - When all prime factors of the underlying transform length are below
- *     BLUESTEIN_MIN_PRIME (29 with AVX, 37 with 128-bit SIMD, 47 in scalar
+ *     BLUESTEIN_MIN_PRIME (29 with AVX, 31 with 128-bit SIMD, 47 in scalar
  *     mode), these return the classic FFTPACK sizes.
- *   - When Bluestein dispatch is active, these include the precomputed
- *     chirp/kernel tables plus Bluestein scratch space.
+ *   - When Rader/Bluestein dispatch is active, these include the precomputed
+ *     Rader or Bluestein tables plus convolution scratch space (as low as
+ *     ~4.5*n for RFFT and ~7.5*n for CFFT on 5-smooth-(p-1) Rader primes).
  */
 FFTPACK_API size_t fftpack_drffti_wsave_len(int n);
 FFTPACK_API size_t fftpack_dcosqi_wsave_len(int n);

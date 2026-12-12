@@ -74,15 +74,15 @@ FFTPACK_API size_t fftpack_cffti_wsave_len(int n) {
 
   int nl = n;
   int p_max = 0;
+  int m_max = 0;
   while (nl % 2 == 0) nl /= 2;
   while (nl % 3 == 0) nl /= 3;
   while (nl % 5 == 0) nl /= 5;
 
-  size_t per_prime_floats = fftpack_blue_scan_primes(nl, &p_max);
+  size_t per_prime_floats = fftpack_blue_scan_primes(nl, &p_max, &m_max);
   if (p_max == 0)
     return 4u * (size_t)n;
 
-  int m_max = fftpack_next_smooth5(2 * p_max - 1);
   size_t scratch = fftpack_blue_scratch_floats(m_max);
   if (p_max == n)
     return scratch + per_prime_floats;
@@ -141,6 +141,59 @@ static void bluestein_init_prime(int ip, int m, float *chirp,
     kernel_fft[k] = a_buf[k] * inv_m;
   }
 }
+
+/*
+ * Initializes 5-smooth Rader tables for odd prime ip (m = ip - 1):
+ *   - perm_half (m / 2 floats): exact float indices g^v mod ip (v = 0..m/2-1),
+ *     exploiting g^{v + m/2} = ip - g^v (mod ip).
+ *   - half kernel_fft (2 * (m/2 + 1) floats): 1/m-scaled DFT of exp(-2pi*i *
+ *     g^{-w} / ip), exploiting K[m - r] = (-1)^r * conj(K[r]).
+ */
+static void rader_init_prime(int ip, int m, float *perm_half,
+                             float *kernel_fft, float *blue_scratch,
+                             float *wa_m, const int *ifac_m) {
+  static const double tpi = 6.28318530717958647692528676655900577;
+  int half = m / 2;
+  int g    = fftpack_primitive_root_smooth5(ip);
+  int ginv = fftpack_powmod(g, ip - 2, ip);
+
+  int gv = 1;
+  for (int v = 0; v < half; v++) {
+    perm_half[v] = (float)gv;
+    gv = (int)(((uint64_t)gv * (uint64_t)g) % (uint64_t)ip);
+  }
+
+  float *a_buf    = fftpack_align32(blue_scratch);
+  float *inner_ch = a_buf + 2 * m;
+  int gw = 1;
+  for (int w = 0; w < half; w++) {
+    double angle = -tpi * (double)gw / (double)ip;
+    float re = (float)cos(angle);
+    float im = (float)sin(angle);
+    a_buf[2 * w]                = re;
+    a_buf[2 * w + 1]            = im;
+    a_buf[2 * (w + half)]       = re;
+    a_buf[2 * (w + half) + 1]   = -im;
+    gw = (int)(((uint64_t)gw * (uint64_t)ginv) % (uint64_t)ip);
+  }
+
+  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
+
+  float inv_m = 1.0f / (float)m;
+  int kern_floats = 2 * (half + 1);
+  for (int k = 0; k < kern_floats; k++) {
+    kernel_fft[k] = a_buf[k] * inv_m;
+  }
+  /* Exact analytical DC sum of non-trivial p-th roots (-1) and Nyquist axis */
+  kernel_fft[0] = -inv_m;
+  kernel_fft[1] = 0.0f;
+  if ((half & 1) == 0) {
+    kernel_fft[2 * half + 1] = 0.0f;
+  } else {
+    kernel_fft[2 * half] = 0.0f;
+  }
+}
+
 void fftpack_blue_init_tables(int *ifac, float *blue_scratch,
                               float *prime_tables) {
   int nf = ifac[1];
@@ -150,17 +203,21 @@ void fftpack_blue_init_tables(int *ifac, float *blue_scratch,
   for (int k = 0; k < nf; k++) {
     int ip = ifac[k + 2];
     if (ip >= BLUESTEIN_MIN_PRIME && ip != prev_ip) {
-      int m = fftpack_next_smooth5(2 * ip - 1);
+      int m = fftpack_conv_m(ip);
       blue_idx++;
       int *ifac_m = FFTPACK_IFAC_SUB(ifac, blue_idx);
 
       float *wa_m       = prime_tables + offset;
       float *kernel_fft = wa_m + 2 * m;
-      float *chirp      = kernel_fft + 2 * (m / 2 + 1);
+      float *aux        = kernel_fft + 2 * (m / 2 + 1);
 
       cffti1(m, wa_m, ifac_m);
-      bluestein_init_prime(ip, m, chirp, kernel_fft, blue_scratch, wa_m,
-                           ifac_m);
+      if (m == ip - 1) {
+        rader_init_prime(ip, m, aux, kernel_fft, blue_scratch, wa_m, ifac_m);
+      } else {
+        bluestein_init_prime(ip, m, aux, kernel_fft, blue_scratch, wa_m,
+                             ifac_m);
+      }
 
       offset += fftpack_blue_prime_floats(ip, m);
       prev_ip = ip;
@@ -182,7 +239,7 @@ FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac) {
     return;
 
   int nf = ifac[1];
-  int m_max = fftpack_next_smooth5(2 * p_max - 1);
+  int m_max = fftpack_conv_max_m(ifac);
   ifac[FFTPACK_IFAC_MMAX_SLOT] = m_max;
 
   size_t wa_len = (nf == 1) ? 0u : fftpack_round8(2u * (size_t)(n - p_max));
@@ -1330,8 +1387,142 @@ void fftpack_blue_exec_inplace(int ip, float *a_buf, float *inner_ch,
   bluestein_cmul_chirp_isign(a_buf, a_buf, chirp, ip, isign);
 }
 
-/* O(ip log ip) Bluestein replacement for passg when
-   ip >= BLUESTEIN_MIN_PRIME */
+/* Pointwise multiply m complex bins in a_buf[0..2*m-1] by Rader half-kernel
+   kernel_fft[0..2*(m/2)+1], where K[m - r] = (-1)^r * conj(K[r]) for fwd
+   (isign < 0) and K_bwd[r] = conj(K[(m - r) mod m]) for bwd (isign > 0). */
+static void rader_cmul_kernel_isign(float *a_buf, const float *kernel_fft,
+                                    int m, float isign) {
+  int half = m / 2;
+  int is_fwd = (isign < 0.0f);
+
+  float ar0 = a_buf[0], ai0 = a_buf[1];
+  float kr0 = kernel_fft[0], ki0 = kernel_fft[1];
+  a_buf[0] = ar0 * kr0 - ai0 * ki0;
+  a_buf[1] = ar0 * ki0 + ai0 * kr0;
+
+  float sgn_h = (!is_fwd && (half & 1)) ? -1.0f : 1.0f;
+  float arh = a_buf[2 * half], aih = a_buf[2 * half + 1];
+  float krh = sgn_h * kernel_fft[2 * half];
+  float kih = sgn_h * kernel_fft[2 * half + 1];
+  a_buf[2 * half]     = arh * krh - aih * kih;
+  a_buf[2 * half + 1] = arh * kih + aih * krh;
+
+  int r = 1;
+#ifdef FFTPACK_HAS_AVX
+  for (; r <= half - 4; r += 4) {
+    int hi = 2 * (m - r - 3);
+    v8f kw     = v8f_loadu(kernel_fft + 2 * r);
+    v8f kw_alt = v8f_neg_even_pairs(kw);
+    if (is_fwd) {
+      v8f_storeu(a_buf + 2 * r, v8f_cmul(v8f_loadu(a_buf + 2 * r), kw));
+      v8f_storeu(a_buf + hi,
+          v8f_cmul_conj(v8f_loadu(a_buf + hi), v8f_rev_pairs(kw_alt)));
+    } else {
+      v8f_storeu(a_buf + 2 * r, v8f_cmul(v8f_loadu(a_buf + 2 * r), kw_alt));
+      v8f_storeu(a_buf + hi,
+          v8f_cmul_conj(v8f_loadu(a_buf + hi), v8f_rev_pairs(kw)));
+    }
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  for (; r <= half - 2; r += 2) {
+    int hi = 2 * (m - r - 1);
+    v4f kw     = v4f_loadu(kernel_fft + 2 * r);
+    v4f kw_alt = v4f_neg_pair0(kw);
+    if (is_fwd) {
+      v4f_storeu(a_buf + 2 * r, v4f_cmul(v4f_loadu(a_buf + 2 * r), kw));
+      v4f_storeu(a_buf + hi,
+          v4f_cmul_conj(v4f_loadu(a_buf + hi), v4f_swap_pairs(kw_alt)));
+    } else {
+      v4f_storeu(a_buf + 2 * r, v4f_cmul(v4f_loadu(a_buf + 2 * r), kw_alt));
+      v4f_storeu(a_buf + hi,
+          v4f_cmul_conj(v4f_loadu(a_buf + hi), v4f_swap_pairs(kw)));
+    }
+  }
+#endif
+  for (; r < half; r++) {
+    float sgn = (r & 1) ? -1.0f : 1.0f;
+    float kr = kernel_fft[2 * r], ki = kernel_fft[2 * r + 1];
+    float alo_r = a_buf[2 * r], alo_i = a_buf[2 * r + 1];
+    int mc = 2 * (m - r);
+    float ahi_r = a_buf[mc], ahi_i = a_buf[mc + 1];
+    if (is_fwd) {
+      a_buf[2 * r]     = alo_r * kr - alo_i * ki;
+      a_buf[2 * r + 1] = alo_r * ki + alo_i * kr;
+      a_buf[mc]        = sgn * (ahi_r * kr + ahi_i * ki);
+      a_buf[mc + 1]    = sgn * (ahi_i * kr - ahi_r * ki);
+    } else {
+      a_buf[2 * r]     = sgn * (alo_r * kr - alo_i * ki);
+      a_buf[2 * r + 1] = sgn * (alo_r * ki + alo_i * kr);
+      a_buf[mc]        = ahi_r * kr + ahi_i * ki;
+      a_buf[mc + 1]    = ahi_i * kr - ahi_r * ki;
+    }
+  }
+}
+
+/* Executes the length-m 5-smooth cyclic convolution core of Rader on a_buf */
+void fftpack_rader_conv_core(int m, float *a_buf, float *inner_ch,
+                             const float *kernel_fft, float *wa_m,
+                             const int *ifac_m, float isign) {
+  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
+  rader_cmul_kernel_isign(a_buf, kernel_fft, m, isign);
+  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
+}
+
+/* Unit-stride complex Rader DFT (safe in-place when in_c == out_c) */
+static void rader_cfft_contig(int ip, const float *in_c, float *out_c,
+                              float *a_buf, float *inner_ch,
+                              const float *perm_half, const float *kernel_fft,
+                              float *wa_m, const int *ifac_m, float isign) {
+  int m    = ip - 1;
+  int half = m / 2;
+  float c0_r = in_c[0], c0_i = in_c[1];
+  float sum_r = c0_r, sum_i = c0_i;
+
+  for (int v = 0; v < half; v++) {
+    int j  = (int)perm_half[v];
+    int jc = ip - j;
+    float r0 = in_c[2 * j],  i0 = in_c[2 * j + 1];
+    float r1 = in_c[2 * jc], i1 = in_c[2 * jc + 1];
+    sum_r += r0 + r1;
+    sum_i += i0 + i1;
+    a_buf[2 * v]              = r0;
+    a_buf[2 * v + 1]          = i0;
+    a_buf[2 * (v + half)]     = r1;
+    a_buf[2 * (v + half) + 1] = i1;
+  }
+
+  fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m, ifac_m, isign);
+
+  out_c[0]              = sum_r;
+  out_c[1]              = sum_i;
+  out_c[2]              = c0_r + a_buf[0];
+  out_c[3]              = c0_i + a_buf[1];
+  out_c[2 * (ip - 1)]   = c0_r + a_buf[2 * half];
+  out_c[2 * ip - 1]     = c0_i + a_buf[2 * half + 1];
+  for (int v = 1; v < half; v++) {
+    int j  = (int)perm_half[v];
+    int jc = ip - j;
+    out_c[2 * jc]     = c0_r + a_buf[2 * (half - v)];
+    out_c[2 * jc + 1] = c0_i + a_buf[2 * (half - v) + 1];
+    out_c[2 * j]      = c0_r + a_buf[2 * (m - v)];
+    out_c[2 * j + 1]  = c0_i + a_buf[2 * (m - v) + 1];
+  }
+}
+
+static inline void passg_store_tw(float *h_base, const float *wa_stage,
+                                  int ido, int idl1, int idx_re,
+                                  float isign, int j, float dr, float di) {
+  int tw_idx = (j - 1) * ido + idx_re;
+  float tr = wa_stage[tw_idx];
+  float ti = wa_stage[tw_idx + 1];
+  float *h_out = h_base + j * idl1;
+  h_out[0] = tr * dr - isign * ti * di;
+  h_out[1] = tr * di + isign * ti * dr;
+}
+
+/* O(ip log ip) Rader/Bluestein replacement for passg when
+   ip >= BLUESTEIN_MIN_PRIME (aux is perm_half if m == ip - 1, else chirp) */
 static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
                             int l1, int idl1,
                             const float * FFTPACK_RESTRICT cc,
@@ -1349,6 +1540,94 @@ static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
 
   float * FFTPACK_RESTRICT a_buf = fftpack_align32(blue_scratch);
   float * FFTPACK_RESTRICT inner_ch = a_buf + 2 * m;
+
+  if (m == ip - 1) {
+    int half = m / 2;
+    if (ido == 2) {
+      if (l1 == 1) {
+        rader_cfft_contig(ip, cc, ch, a_buf, inner_ch, chirp, kernel_fft,
+                          wa_m, ifac_m, isign);
+      } else {
+        for (k = 0; k < l1; k++) {
+          const float *c_col = cc + k * ip * 2;
+          float c0_r = c_col[0], c0_i = c_col[1];
+          float sum_r = c0_r, sum_i = c0_i;
+          for (int v = 0; v < half; v++) {
+            int jv = (int)chirp[v];
+            int jc = ip - jv;
+            float r0 = c_col[2 * jv], i0 = c_col[2 * jv + 1];
+            float r1 = c_col[2 * jc], i1 = c_col[2 * jc + 1];
+            sum_r += r0 + r1;
+            sum_i += i0 + i1;
+            a_buf[2 * v]              = r0;
+            a_buf[2 * v + 1]          = i0;
+            a_buf[2 * (v + half)]     = r1;
+            a_buf[2 * (v + half) + 1] = i1;
+          }
+          fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m,
+                                  ifac_m, isign);
+          float *h_base = ch + 2 * k;
+          h_base[0]                  = sum_r;
+          h_base[1]                  = sum_i;
+          h_base[idl1]               = c0_r + a_buf[0];
+          h_base[idl1 + 1]           = c0_i + a_buf[1];
+          h_base[(ip - 1) * idl1]    = c0_r + a_buf[2 * half];
+          h_base[(ip - 1) * idl1 + 1] = c0_i + a_buf[2 * half + 1];
+          for (int v = 1; v < half; v++) {
+            int jv = (int)chirp[v];
+            int jc = ip - jv;
+            h_base[jc * idl1]     = c0_r + a_buf[2 * (half - v)];
+            h_base[jc * idl1 + 1] = c0_i + a_buf[2 * (half - v) + 1];
+            h_base[jv * idl1]     = c0_r + a_buf[2 * (m - v)];
+            h_base[jv * idl1 + 1] = c0_i + a_buf[2 * (m - v) + 1];
+          }
+        }
+      }
+      *nac = 1;
+      return;
+    }
+
+    for (k = 0; k < l1; k++) {
+      for (i = 0; i < idot; i++) {
+        int idx_re = 2 * i;
+        const float *c_base = cc + idx_re + k * ip * ido;
+        float c0_r = c_base[0], c0_i = c_base[1];
+        float sum_r = c0_r, sum_i = c0_i;
+        for (int v = 0; v < half; v++) {
+          int jv = (int)chirp[v];
+          int jc = ip - jv;
+          const float *cj  = c_base + jv * ido;
+          const float *cjc = c_base + jc * ido;
+          sum_r += cj[0] + cjc[0];
+          sum_i += cj[1] + cjc[1];
+          a_buf[2 * v]              = cj[0];
+          a_buf[2 * v + 1]          = cj[1];
+          a_buf[2 * (v + half)]     = cjc[0];
+          a_buf[2 * (v + half) + 1] = cjc[1];
+        }
+        fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m,
+                                ifac_m, isign);
+        float *h_base = ch + idx_re + k * ido;
+        h_base[0] = sum_r;
+        h_base[1] = sum_i;
+        passg_store_tw(h_base, wa_stage, ido, idl1, idx_re, isign, 1,
+                       c0_r + a_buf[0], c0_i + a_buf[1]);
+        passg_store_tw(h_base, wa_stage, ido, idl1, idx_re, isign, ip - 1,
+                       c0_r + a_buf[2 * half], c0_i + a_buf[2 * half + 1]);
+        for (int v = 1; v < half; v++) {
+          int jv = (int)chirp[v];
+          passg_store_tw(h_base, wa_stage, ido, idl1, idx_re, isign, ip - jv,
+                         c0_r + a_buf[2 * (half - v)],
+                         c0_i + a_buf[2 * (half - v) + 1]);
+          passg_store_tw(h_base, wa_stage, ido, idl1, idx_re, isign, jv,
+                         c0_r + a_buf[2 * (m - v)],
+                         c0_i + a_buf[2 * (m - v) + 1]);
+        }
+      }
+    }
+    *nac = 1;
+    return;
+  }
 
   if (ido == 2) {
     for (k = 0; k < l1; k++) {
@@ -1391,14 +1670,8 @@ static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
       h_base[0] = a_buf[0];
       h_base[1] = a_buf[1];
       for (j = 1; j < ip; j++) {
-        float dr = a_buf[2 * j];
-        float di = a_buf[2 * j + 1];
-        int tw_idx = (j - 1) * ido + idx_re;
-        float tr = wa_stage[tw_idx];
-        float ti = wa_stage[tw_idx + 1];
-        float *h_out = h_base + j * idl1;
-        h_out[0] = tr * dr - isign * ti * di;
-        h_out[1] = tr * di + isign * ti * dr;
+        passg_store_tw(h_base, wa_stage, ido, idl1, idx_re, isign, j,
+                       a_buf[2 * j], a_buf[2 * j + 1]);
       }
     }
   }
@@ -1427,12 +1700,18 @@ static inline void blue_prime_ctx_init(blue_prime_ctx_t *ctx, float *wsave,
   ctx->chirp      = ctx->kernel_fft + 2 * (ctx->m / 2 + 1);
 }
 
-/* Direct in-place Bluestein complex FFT for pure prime
+/* Direct in-place Rader/Bluestein complex FFT for pure prime
    n >= BLUESTEIN_MIN_PRIME */
 static void cfftf_bluestein_prime(int n, float *c, float *wsave,
                                   const int *ifac, float isign) {
   blue_prime_ctx_t ctx;
   blue_prime_ctx_init(&ctx, wsave, ifac);
+
+  if (ctx.m == n - 1) {
+    rader_cfft_contig(n, c, c, ctx.a_buf, ctx.inner_ch, ctx.chirp,
+                      ctx.kernel_fft, ctx.wa_m, ctx.ifac_m, isign);
+    return;
+  }
 
   bluestein_cmul_chirp_isign(ctx.a_buf, c, ctx.chirp, n, isign);
   memset(ctx.a_buf + 2 * n, 0, (size_t)(2 * (ctx.m - n)) * sizeof(float));

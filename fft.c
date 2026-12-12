@@ -47,7 +47,8 @@ static rfft_bluestein_mode_t rfft_bluestein_mode(int n) {
   while (nl % 5 == 0) nl /= 5;
 
   int p_max = 0;
-  (void)fftpack_blue_scan_primes(nl, &p_max);
+  int m_max = 0;
+  (void)fftpack_blue_scan_primes(nl, &p_max, &m_max);
   if (p_max == 0)
     return RFFT_MODE_CLASSIC;
   if (n % 2 == 0)
@@ -70,13 +71,20 @@ static inline rfft_bluestein_mode_t rfft_bluestein_mode_ifac(int n,
   return RFFT_MODE_CLASSIC;
 }
 
+static size_t rfft_odd_rader_wsave_len(int n) {
+  int m = n - 1;
+  size_t scratch = 2u * (size_t)m + 8u;
+  size_t tables  = fftpack_round8(2u * (size_t)m + (size_t)(m / 2));
+  return scratch + tables;
+}
+
 static size_t rfft_odd_comp_wsave_len(int n) {
   int nl = n;
   int p_max = 0;
+  int m_max = 0;
   while (nl % 3 == 0) nl /= 3;
   while (nl % 5 == 0) nl /= 5;
-  size_t per_prime = fftpack_blue_scan_primes(nl, &p_max);
-  int m_max = fftpack_next_smooth5(2 * p_max - 1);
+  size_t per_prime = fftpack_blue_scan_primes(nl, &p_max, &m_max);
   size_t wa_len = fftpack_round8((size_t)(n - p_max));
   return (size_t)n + wa_len + fftpack_blue_scratch_floats(m_max) + per_prime;
 }
@@ -154,7 +162,8 @@ FFTPACK_API size_t fftpack_drffti_wsave_len(int n) {
   case RFFT_MODE_EVEN_BLUESTEIN:
     return 2u * (size_t)((n / 2) / 2) + fftpack_cffti_wsave_len(n / 2);
   case RFFT_MODE_ODD_PRIME:
-    return fftpack_cffti_wsave_len(n);
+    return fftpack_is_rader_prime(n) ? rfft_odd_rader_wsave_len(n)
+                                     : fftpack_cffti_wsave_len(n);
   case RFFT_MODE_ODD_COMPOSITE:
     return rfft_odd_comp_wsave_len(n);
   case RFFT_MODE_CLASSIC:
@@ -175,7 +184,9 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac) {
   case RFFT_MODE_EVEN_BLUESTEIN:
     return 2u * (size_t)((n / 2) / 2) + cffti_wsave_len_ifac(n / 2, ifac);
   case RFFT_MODE_ODD_PRIME:
-    return cffti_wsave_len_ifac(n, ifac);
+    return (FFTPACK_IFAC_SUB(ifac, 1)[0] == n - 1)
+               ? rfft_odd_rader_wsave_len(n)
+               : cffti_wsave_len_ifac(n, ifac);
   case RFFT_MODE_ODD_COMPOSITE:
     return rfft_odd_comp_wsave_len_ifac(n, ifac);
   case RFFT_MODE_CLASSIC:
@@ -188,12 +199,18 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac) {
 /*
  * Initializes wsave and ifac for length-n real transforms.
  * Workspace layouts (front wsave[0..n-1] is ALWAYS pure scratch across all
- * four modes so dcosqf/dcosqb can safely use xh = wsave_rfft as scratch):
+ * modes so dcosqf/dcosqb can safely use xh = wsave_rfft as scratch):
  *   - CLASSIC:        [ch (n)] [wa (n)]
  *   - EVEN_BLUESTEIN: [wsave_cfft(n/2)] [wa_half (2 * ((n/2)/2))]
- *   - ODD_PRIME:      [blue_scratch (4*m + 8)] [wa_m | half_kern | half_chirp]
+ *   - ODD_PRIME:      [rader_scratch (2*m + 8)] [wa_m | rkern | half_perm]
+ *                     (when n - 1 = m is 5-smooth, n <= RADER_MAX_PRIME), or
+ *                     [blue_scratch (4*m + 8)] [wa_m | half_kern | half_chirp]
  *   - ODD_COMPOSITE:  [ch (n)] [wa (round8(n - p_max))] [blue_scratch] [tables]
  */
+#ifndef FFTPACK_NO_BLUESTEIN
+static void drffti_rader_prime(int n, float *wsave, int *ifac);
+#endif
+
 FFTPACK_API void fftpack_drffti(int n, float *wsave, int *ifac) {
   if (n <= 1 || n > FFTPACK_MAX_N)
     return;
@@ -213,13 +230,17 @@ FFTPACK_API void fftpack_drffti(int n, float *wsave, int *ifac) {
     return;
   }
   case RFFT_MODE_ODD_PRIME:
-    fftpack_cffti(n, wsave, ifac);
+    if (fftpack_is_rader_prime(n)) {
+      drffti_rader_prime(n, wsave, ifac);
+    } else {
+      fftpack_cffti(n, wsave, ifac);
+    }
     return;
   case RFFT_MODE_ODD_COMPOSITE: {
     float *wa = wsave + n;
     drfti1(n, wa, ifac);
     int p_max = fftpack_bluestein_max_prime(ifac);
-    int m_max = fftpack_next_smooth5(2 * p_max - 1);
+    int m_max = fftpack_conv_max_m(ifac);
     ifac[FFTPACK_IFAC_MMAX_SLOT] = m_max;
     float *blue_scratch = wa + fftpack_round8((size_t)(n - p_max));
     float *prime_tables = blue_scratch + fftpack_blue_scratch_floats(m_max);
@@ -1513,9 +1534,10 @@ static inline void rfft_blue_map_get(const rfft_blue_map_t *map,
   *chirp      = *kernel_fft + 2 * (m / 2 + 1);
 }
 
-/* Native Hermitian-aware forward Bluestein stage for odd prime ip inside
-   drftf1: pairs 2 real DC columns per complex Bluestein FFT and transforms
-   only the (ido - 1)/2 non-conjugate interior complex pairs. */
+/* Native Hermitian-aware forward Rader/Bluestein stage for odd prime ip inside
+   drftf1: pairs 2 real DC columns per complex FFT and transforms only the
+   (ido - 1)/2 non-conjugate interior complex pairs (aux is perm_half when
+   m == ip - 1, else chirp). */
 static void dradfg_bluestein(int ido, int ip, int l1,
                              const float * FFTPACK_RESTRICT in,
                              float * FFTPACK_RESTRICT out,
@@ -1531,6 +1553,118 @@ static void dradfg_bluestein(int ido, int ip, int l1,
   int m    = ifac_m[0];
   float *a_buf    = fftpack_align32(blue_scratch);
   float *inner_ch = a_buf + 2 * m;
+
+  if (m == ip - 1) {
+    int k = 0;
+    for (; k <= l1 - 2; k += 2) {
+      const float *in0 = in + k * ido;
+      const float *in1 = in + (k + 1) * ido;
+      float c0_r = in0[0], c0_i = in1[0];
+      float sum_r = c0_r, sum_i = c0_i;
+      for (int v = 0; v < half; v++) {
+        int j  = (int)chirp[v];
+        int jc = ip - j;
+        float r0 = in0[j * idl1],  i0 = in1[j * idl1];
+        float r1 = in0[jc * idl1], i1 = in1[jc * idl1];
+        sum_r += r0 + r1;
+        sum_i += i0 + i1;
+        a_buf[2 * v]              = r0;
+        a_buf[2 * v + 1]          = i0;
+        a_buf[2 * (v + half)]     = r1;
+        a_buf[2 * (v + half) + 1] = i1;
+      }
+      fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m,
+                              ifac_m, -1.0f);
+      float *o0 = out + k * t10;
+      float *o1 = out + (k + 1) * t10;
+      o0[0] = sum_r;
+      o1[0] = sum_i;
+      for (int u = 0; u < half; u++) {
+        int k_raw = (u == 0) ? 1 : (ip - (int)chirp[half - u]);
+        int l  = (k_raw <= half) ? k_raw : (ip - k_raw);
+        int s0 = (k_raw <= half) ? (2 * u) : (2 * (u + half));
+        int s1 = (k_raw <= half) ? (2 * (u + half)) : (2 * u);
+        float ra = c0_r + a_buf[s0], ia = c0_i + a_buf[s0 + 1];
+        float rb = c0_r + a_buf[s1], ib = c0_i + a_buf[s1 + 1];
+        int pos = 2 * l * ido;
+        o0[pos - 1] = 0.5f * (ra + rb);
+        o0[pos]     = 0.5f * (ia - ib);
+        o1[pos - 1] = 0.5f * (ia + ib);
+        o1[pos]     = 0.5f * (rb - ra);
+      }
+    }
+    if (k < l1) {
+      const float *in0 = in + k * ido;
+      float c0_r = in0[0], sum_r = c0_r;
+      for (int v = 0; v < half; v++) {
+        int j  = (int)chirp[v];
+        int jc = ip - j;
+        float r0 = in0[j * idl1], r1 = in0[jc * idl1];
+        sum_r += r0 + r1;
+        a_buf[2 * v]              = r0;
+        a_buf[2 * v + 1]          = 0.0f;
+        a_buf[2 * (v + half)]     = r1;
+        a_buf[2 * (v + half) + 1] = 0.0f;
+      }
+      fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m,
+                              ifac_m, -1.0f);
+      float *o0 = out + k * t10;
+      o0[0] = sum_r;
+      for (int u = 0; u < half; u++) {
+        int k_raw = (u == 0) ? 1 : (ip - (int)chirp[half - u]);
+        int l   = (k_raw <= half) ? k_raw : (ip - k_raw);
+        int src = (k_raw <= half) ? (2 * u) : (2 * (u + half));
+        int pos = 2 * l * ido;
+        o0[pos - 1] = c0_r + a_buf[src];
+        o0[pos]     = a_buf[src + 1];
+      }
+    }
+    if (ido == 1)
+      return;
+
+    for (k = 0; k < l1; k++) {
+      const float *ik_in = in + k * ido;
+      float *ok = out + k * t10;
+      for (int i = 2; i < ido; i += 2) {
+        int ic = ido - i;
+        float c0_r = ik_in[i - 1], c0_i = ik_in[i];
+        float sum_r = c0_r, sum_i = c0_i;
+        for (int v = 0; v < half; v++) {
+          int j  = (int)chirp[v];
+          int jc = ip - j;
+          const float *cr0 = ik_in + i - 1 + j * idl1;
+          const float *wj0 = wa + (j - 1) * ido + i - 2;
+          const float *cr1 = ik_in + i - 1 + jc * idl1;
+          const float *wj1 = wa + (jc - 1) * ido + i - 2;
+          float r0 = cr0[0] * wj0[0] + cr0[1] * wj0[1];
+          float i0 = cr0[1] * wj0[0] - cr0[0] * wj0[1];
+          float r1 = cr1[0] * wj1[0] + cr1[1] * wj1[1];
+          float i1 = cr1[1] * wj1[0] - cr1[0] * wj1[1];
+          sum_r += r0 + r1;
+          sum_i += i0 + i1;
+          a_buf[2 * v]              = r0;
+          a_buf[2 * v + 1]          = i0;
+          a_buf[2 * (v + half)]     = r1;
+          a_buf[2 * (v + half) + 1] = i1;
+        }
+        fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m,
+                                ifac_m, -1.0f);
+        ok[i - 1] = sum_r;
+        ok[i]     = sum_i;
+        for (int u = 0; u < half; u++) {
+          int k_raw = (u == 0) ? 1 : (ip - (int)chirp[half - u]);
+          int l  = (k_raw <= half) ? k_raw : (ip - k_raw);
+          int s0 = (k_raw <= half) ? (2 * u) : (2 * (u + half));
+          int s1 = (k_raw <= half) ? (2 * (u + half)) : (2 * u);
+          ok[2 * l * ido + i - 1]        = c0_r + a_buf[s0];
+          ok[2 * l * ido + i]            = c0_i + a_buf[s0 + 1];
+          ok[(2 * l - 1) * ido + ic - 1] = c0_r + a_buf[s1];
+          ok[(2 * l - 1) * ido + ic]     = -(c0_i + a_buf[s1 + 1]);
+        }
+      }
+    }
+    return;
+  }
 
   /* 1. DC (i = 0): pair adjacent real columns (k, k + 1) into 1 complex FFT */
   int k = 0;
@@ -1850,6 +1984,133 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
   r[0]     = z0_re + z0_im;
   r[n - 1] = z0_re - z0_im;
 }
+
+/*
+ * Single-real-RFFT Hartley Rader initialization and forward transform for odd
+ * prime n >= BLUESTEIN_MIN_PRIME when m = n - 1 is 5-smooth:
+ *   - rkern[0..m-1] holds (1/m)*drftf1(cos(2pi*g^{-w}/n) - sin(2pi*g^{-w}/n)),
+ *     whose even bins equal K[r] and odd bins equal -i*K[r], allowing both Re
+ *     and Im outputs to be evaluated in ONE length-m real RFFT pair (~4.5n
+ *     wsave floats, 4x less FFT work than complex Bluestein).
+ */
+static void drffti_rader_prime(int n, float *wsave, int *ifac) {
+  static const double tpi = 6.28318530717958647692528676655900577;
+  int m    = n - 1;
+  int half = m / 2;
+
+  ifac[0] = n;
+  ifac[1] = 1;
+  ifac[2] = n;
+  ifac[FFTPACK_IFAC_MMAX_SLOT] = m;
+
+  int *ifac_m     = FFTPACK_IFAC_SUB(ifac, 1);
+  float *a_buf    = fftpack_align32(wsave);
+  float *ch       = a_buf + m;
+  float *wa_m     = wsave + (2 * m + 8);
+  float *rkern    = wa_m + m;
+  float *perm_half = rkern + m;
+
+  drfti1(m, wa_m, ifac_m);
+
+  int g    = fftpack_primitive_root_smooth5(n);
+  int ginv = fftpack_powmod(g, n - 2, n);
+
+  int gv = 1;
+  for (int v = 0; v < half; v++) {
+    perm_half[v] = (float)gv;
+    gv = (int)(((uint64_t)gv * (uint64_t)g) % (uint64_t)n);
+  }
+
+  int gw = 1;
+  for (int w = 0; w < half; w++) {
+    double angle = tpi * (double)gw / (double)n;
+    float cs = (float)cos(angle);
+    float sn = (float)sin(angle);
+    a_buf[w]        = cs - sn;
+    a_buf[w + half] = cs + sn;
+    gw = (int)(((uint64_t)gw * (uint64_t)ginv) % (uint64_t)n);
+  }
+
+  drftf1(m, a_buf, ch, wa_m, ifac_m);
+
+  float inv_m = 1.0f / (float)m;
+  for (int k = 0; k < m; k++) {
+    rkern[k] = a_buf[k] * inv_m;
+  }
+  rkern[0] = -inv_m;
+}
+
+static inline void drftb1(int n, float * FFTPACK_RESTRICT c,
+                          float * FFTPACK_RESTRICT ch,
+                          float * FFTPACK_RESTRICT wa, const int *ifac);
+
+static void drfftf_rader_prime(int n, float * FFTPACK_RESTRICT r,
+                               float * FFTPACK_RESTRICT wsave,
+                               const int * FFTPACK_RESTRICT ifac) {
+  int m    = n - 1;
+  int half = m / 2;
+  const int *ifac_m      = FFTPACK_IFAC_SUB(ifac, 1);
+  float *a_buf           = fftpack_align32(wsave);
+  float *ch              = a_buf + m;
+  float *wa_m            = wsave + (2 * m + 8);
+  const float *rkern     = wa_m + m;
+  const float *perm_half = rkern + m;
+
+  float r0  = r[0];
+  float sum = r0;
+  for (int v = 0; v < half; v++) {
+    int j = (int)perm_half[v];
+    float x0 = r[j], x1 = r[n - j];
+    sum += x0 + x1;
+    a_buf[v]        = x0;
+    a_buf[v + half] = x1;
+  }
+
+  drftf1(m, a_buf, ch, wa_m, ifac_m);
+
+  a_buf[0] *= 0.5f * rkern[0];
+  int i = 1;
+#ifdef FFTPACK_HAS_AVX
+  v8f vh8 = v8f_set1(0.5f);
+  for (; i <= m - 9; i += 8) {
+    v8f_storeu(a_buf + i,
+        v8f_mul(vh8, v8f_cmul(v8f_loadu(a_buf + i), v8f_loadu(rkern + i))));
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  v4f vh4 = v4f_set1(0.5f);
+  for (; i <= m - 5; i += 4) {
+    v4f_storeu(a_buf + i,
+        v4f_mul(vh4, v4f_cmul(v4f_loadu(a_buf + i), v4f_loadu(rkern + i))));
+  }
+#endif
+  for (; i <= m - 3; i += 2) {
+    float ar = a_buf[i], ai = a_buf[i + 1];
+    float kr = 0.5f * rkern[i], ki = 0.5f * rkern[i + 1];
+    a_buf[i]     = ar * kr - ai * ki;
+    a_buf[i + 1] = ar * ki + ai * kr;
+  }
+  a_buf[m - 1] *= 0.5f * rkern[m - 1];
+
+  drftb1(m, a_buf, ch, wa_m, ifac_m);
+
+  r[0] = sum;
+  r[1] = r0 + (a_buf[0] + a_buf[half]);
+  r[2] = a_buf[0] - a_buf[half];
+  for (int u = 1; u < half; u++) {
+    int k_raw = n - (int)perm_half[half - u];
+    float zu  = a_buf[u];
+    float zuh = a_buf[u + half];
+    if (k_raw <= half) {
+      r[2 * k_raw - 1] = r0 + (zu + zuh);
+      r[2 * k_raw]     = zu - zuh;
+    } else {
+      int k = n - k_raw;
+      r[2 * k - 1] = r0 + (zu + zuh);
+      r[2 * k]     = zuh - zu;
+    }
+  }
+}
 #endif
 
 FFTPACK_API void fftpack_drfftf(int n, float *r, float *wsave, int *ifac) {
@@ -1861,7 +2122,11 @@ FFTPACK_API void fftpack_drfftf(int n, float *r, float *wsave, int *ifac) {
     drfftf_even_bluestein(n, r, wsave, ifac);
     return;
   case RFFT_MODE_ODD_PRIME:
-    fftpack_cfftf_real_prime(n, r, wsave, ifac);
+    if (FFTPACK_IFAC_SUB(ifac, 1)[0] == n - 1) {
+      drfftf_rader_prime(n, r, wsave, ifac);
+    } else {
+      fftpack_cfftf_real_prime(n, r, wsave, ifac);
+    }
     return;
   case RFFT_MODE_ODD_COMPOSITE:
   case RFFT_MODE_CLASSIC:
@@ -3199,10 +3464,18 @@ static void dradbg(int ido, int ip, int l1, int idl1,
 }
 
 #ifndef FFTPACK_NO_BLUESTEIN
-/* Native Hermitian-aware backward Bluestein stage for odd prime ip inside
-   drftb1: pairs 2 Hermitian half-complex spectra into 1 inverse complex
-   Bluestein FFT (yielding 2 real DC columns) and transforms only the
-   (ido - 1)/2 non-conjugate interior complex pairs. */
+static inline void dradbg_store_tw(float *ok, const float *wa, int ido,
+                                   int idl1, int i, int j, float zr, float zi) {
+  const float *wj = wa + (j - 1) * ido + i - 2;
+  float *dst = ok + i - 1 + j * idl1;
+  dst[0] = wj[0] * zr - wj[1] * zi;
+  dst[1] = wj[0] * zi + wj[1] * zr;
+}
+
+/* Native Hermitian-aware backward Rader/Bluestein stage for odd prime ip
+   inside drftb1: pairs 2 Hermitian half-complex spectra into 1 inverse complex
+   FFT (yielding 2 real DC columns) and transforms only the (ido - 1)/2
+   non-conjugate interior complex pairs (aux is perm_half when m == ip - 1). */
 static void dradbg_bluestein(int ido, int ip, int l1,
                              const float * FFTPACK_RESTRICT in,
                              float * FFTPACK_RESTRICT out,
@@ -3218,6 +3491,135 @@ static void dradbg_bluestein(int ido, int ip, int l1,
   int m    = ifac_m[0];
   float *a_buf    = fftpack_align32(blue_scratch);
   float *inner_ch = a_buf + 2 * m;
+
+  if (m == ip - 1) {
+    int k = 0;
+    for (; k <= l1 - 2; k += 2) {
+      const float *in0 = in + k * t10;
+      const float *in1 = in + (k + 1) * t10;
+      float c0_r = in0[0], c0_i = in1[0];
+      float sum_r = c0_r, sum_i = c0_i;
+      for (int v = 0; v < half; v++) {
+        int j   = (int)chirp[v];
+        int l   = (j <= half) ? j : (ip - j);
+        int pos = 2 * l * ido;
+        float r0 = in0[pos - 1], i0 = in0[pos];
+        float r1 = in1[pos - 1], i1 = in1[pos];
+        float z_lo_r = r0 - i1, z_lo_i = i0 + r1;
+        float z_hi_r = r0 + i1, z_hi_i = r1 - i0;
+        sum_r += 2.0f * r0;
+        sum_i += 2.0f * r1;
+        if (j <= half) {
+          a_buf[2 * v]              = z_lo_r;
+          a_buf[2 * v + 1]          = z_lo_i;
+          a_buf[2 * (v + half)]     = z_hi_r;
+          a_buf[2 * (v + half) + 1] = z_hi_i;
+        } else {
+          a_buf[2 * v]              = z_hi_r;
+          a_buf[2 * v + 1]          = z_hi_i;
+          a_buf[2 * (v + half)]     = z_lo_r;
+          a_buf[2 * (v + half) + 1] = z_lo_i;
+        }
+      }
+      fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m,
+                              ifac_m, +1.0f);
+      float *o0 = out + k * ido;
+      float *o1 = out + (k + 1) * ido;
+      o0[0]               = sum_r;
+      o1[0]               = sum_i;
+      o0[idl1]            = c0_r + a_buf[0];
+      o1[idl1]            = c0_i + a_buf[1];
+      o0[(ip - 1) * idl1] = c0_r + a_buf[2 * half];
+      o1[(ip - 1) * idl1] = c0_i + a_buf[2 * half + 1];
+      for (int v = 1; v < half; v++) {
+        int j  = (int)chirp[v];
+        int jc = ip - j;
+        o0[jc * idl1] = c0_r + a_buf[2 * (half - v)];
+        o1[jc * idl1] = c0_i + a_buf[2 * (half - v) + 1];
+        o0[j * idl1]  = c0_r + a_buf[2 * (m - v)];
+        o1[j * idl1]  = c0_i + a_buf[2 * (m - v) + 1];
+      }
+    }
+    if (k < l1) {
+      const float *in0 = in + k * t10;
+      float c0_r = in0[0], sum_r = c0_r;
+      for (int v = 0; v < half; v++) {
+        int j   = (int)chirp[v];
+        int l   = (j <= half) ? j : (ip - j);
+        int pos = 2 * l * ido;
+        float r0 = in0[pos - 1];
+        float i0 = (j <= half) ? in0[pos] : -in0[pos];
+        sum_r += 2.0f * r0;
+        a_buf[2 * v]              = r0;
+        a_buf[2 * v + 1]          = i0;
+        a_buf[2 * (v + half)]     = r0;
+        a_buf[2 * (v + half) + 1] = -i0;
+      }
+      fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m,
+                              ifac_m, +1.0f);
+      float *o0 = out + k * ido;
+      o0[0]               = sum_r;
+      o0[idl1]            = c0_r + a_buf[0];
+      o0[(ip - 1) * idl1] = c0_r + a_buf[2 * half];
+      for (int v = 1; v < half; v++) {
+        int j  = (int)chirp[v];
+        int jc = ip - j;
+        o0[jc * idl1] = c0_r + a_buf[2 * (half - v)];
+        o0[j * idl1]  = c0_r + a_buf[2 * (m - v)];
+      }
+    }
+    if (ido == 1)
+      return;
+
+    for (k = 0; k < l1; k++) {
+      const float *ik_in = in + k * t10;
+      float *ok = out + k * ido;
+      for (int i = 2; i < ido; i += 2) {
+        int ic = ido - i;
+        float c0_r = ik_in[i - 1], c0_i = ik_in[i];
+        float sum_r = c0_r, sum_i = c0_i;
+        for (int v = 0; v < half; v++) {
+          int j = (int)chirp[v];
+          int l = (j <= half) ? j : (ip - j);
+          float rl = ik_in[2 * l * ido + i - 1];
+          float il = ik_in[2 * l * ido + i];
+          float rc = ik_in[(2 * l - 1) * ido + ic - 1];
+          float ci = -ik_in[(2 * l - 1) * ido + ic];
+          sum_r += rl + rc;
+          sum_i += il + ci;
+          if (j <= half) {
+            a_buf[2 * v]              = rl;
+            a_buf[2 * v + 1]          = il;
+            a_buf[2 * (v + half)]     = rc;
+            a_buf[2 * (v + half) + 1] = ci;
+          } else {
+            a_buf[2 * v]              = rc;
+            a_buf[2 * v + 1]          = ci;
+            a_buf[2 * (v + half)]     = rl;
+            a_buf[2 * (v + half) + 1] = il;
+          }
+        }
+        fftpack_rader_conv_core(m, a_buf, inner_ch, kernel_fft, wa_m,
+                                ifac_m, +1.0f);
+        ok[i - 1] = sum_r;
+        ok[i]     = sum_i;
+        dradbg_store_tw(ok, wa, ido, idl1, i, 1,
+                        c0_r + a_buf[0], c0_i + a_buf[1]);
+        dradbg_store_tw(ok, wa, ido, idl1, i, ip - 1,
+                        c0_r + a_buf[2 * half], c0_i + a_buf[2 * half + 1]);
+        for (int v = 1; v < half; v++) {
+          int j = (int)chirp[v];
+          dradbg_store_tw(ok, wa, ido, idl1, i, ip - j,
+                          c0_r + a_buf[2 * (half - v)],
+                          c0_i + a_buf[2 * (half - v) + 1]);
+          dradbg_store_tw(ok, wa, ido, idl1, i, j,
+                          c0_r + a_buf[2 * (m - v)],
+                          c0_i + a_buf[2 * (m - v) + 1]);
+        }
+      }
+    }
+    return;
+  }
 
   /* 1. DC (i = 0): pair adjacent Hermitian spectra (k, k + 1) */
   int k = 0;
@@ -3317,11 +3719,8 @@ static void dradbg_bluestein(int ido, int ip, int l1,
       ok[i - 1] = a_buf[0];
       ok[i]     = a_buf[1];
       for (int j = 1; j < ip; j++) {
-        float zr = a_buf[2 * j], zi = a_buf[2 * j + 1];
-        const float *wj = wa + (j - 1) * ido + i - 2;
-        float *dst = ok + i - 1 + j * idl1;
-        dst[0] = wj[0] * zr - wj[1] * zi;
-        dst[1] = wj[0] * zi + wj[1] * zr;
+        dradbg_store_tw(ok, wa, ido, idl1, i, j,
+                        a_buf[2 * j], a_buf[2 * j + 1]);
       }
     }
   }
@@ -3528,6 +3927,69 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
 
   fftpack_cfftb(k, r, wsave, ifac);
 }
+
+static void drfftb_rader_prime(int n, float * FFTPACK_RESTRICT r,
+                               float * FFTPACK_RESTRICT wsave,
+                               const int * FFTPACK_RESTRICT ifac) {
+  int m    = n - 1;
+  int half = m / 2;
+  const int *ifac_m      = FFTPACK_IFAC_SUB(ifac, 1);
+  float *a_buf           = fftpack_align32(wsave);
+  float *ch              = a_buf + m;
+  float *wa_m            = wsave + (2 * m + 8);
+  const float *rkern     = wa_m + m;
+  const float *perm_half = rkern + m;
+
+  float r0     = r[0];
+  float w0_re  = r[1];
+  float w0_im  = r[2];
+  float re_sum = w0_re;
+  a_buf[0]     = w0_re + w0_im;
+  a_buf[half]  = w0_re - w0_im;
+
+  for (int u = 1; u < half; u++) {
+    int k_raw = n - (int)perm_half[half - u];
+    int k     = (k_raw <= half) ? k_raw : (n - k_raw);
+    float wre = r[2 * k - 1];
+    float wim = (k_raw <= half) ? r[2 * k] : -r[2 * k];
+    re_sum += wre;
+    a_buf[u]        = wre + wim;
+    a_buf[u + half] = wre - wim;
+  }
+
+  drftf1(m, a_buf, ch, wa_m, ifac_m);
+
+  a_buf[0] *= rkern[0];
+  int i = 1;
+#ifdef FFTPACK_HAS_AVX
+  for (; i <= m - 9; i += 8) {
+    v8f_storeu(a_buf + i,
+        v8f_cmul_conj(v8f_loadu(a_buf + i), v8f_loadu(rkern + i)));
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  for (; i <= m - 5; i += 4) {
+    v4f_storeu(a_buf + i,
+        v4f_cmul_conj(v4f_loadu(a_buf + i), v4f_loadu(rkern + i)));
+  }
+#endif
+  for (; i <= m - 3; i += 2) {
+    float ar = a_buf[i], ai = a_buf[i + 1];
+    float kr = rkern[i], ki = rkern[i + 1];
+    a_buf[i]     = ar * kr + ai * ki;
+    a_buf[i + 1] = ai * kr - ar * ki;
+  }
+  a_buf[m - 1] *= rkern[m - 1];
+
+  drftb1(m, a_buf, ch, wa_m, ifac_m);
+
+  r[0] = r0 + 2.0f * re_sum;
+  for (int v = 0; v < half; v++) {
+    int j = (int)perm_half[v];
+    r[j]     = r0 + a_buf[v];
+    r[n - j] = r0 + a_buf[v + half];
+  }
+}
 #endif
 
 FFTPACK_API void fftpack_drfftb(int n, float *r, float *wsave, int *ifac) {
@@ -3539,7 +4001,11 @@ FFTPACK_API void fftpack_drfftb(int n, float *r, float *wsave, int *ifac) {
     drfftb_even_bluestein(n, r, wsave, ifac);
     return;
   case RFFT_MODE_ODD_PRIME:
-    fftpack_cfftb_real_prime(n, r, wsave, ifac);
+    if (FFTPACK_IFAC_SUB(ifac, 1)[0] == n - 1) {
+      drfftb_rader_prime(n, r, wsave, ifac);
+    } else {
+      fftpack_cfftb_real_prime(n, r, wsave, ifac);
+    }
     return;
   case RFFT_MODE_ODD_COMPOSITE:
   case RFFT_MODE_CLASSIC:

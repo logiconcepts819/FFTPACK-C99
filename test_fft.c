@@ -707,7 +707,7 @@ static int test_api_edges(void) {
   if (!check_wsave_bounds(64799952)) ok = 0;
   if (fftpack_cffti_wsave_len(64799953) == 0) ok = 0;
   {
-    int p = 131071; /* Mersenne prime 2^17 - 1 */
+    int p = 131071; /* Mersenne prime 2^17 - 1 (Bluestein) */
     size_t wl = fftpack_drffti_wsave_len(p);
     float *w = (float *)malloc(wl * sizeof(float));
     int ifac[FFTPACK_IFAC_LEN];
@@ -720,6 +720,25 @@ static int test_api_edges(void) {
       ok = 0;
     }
   }
+#ifndef FFTPACK_NO_BLUESTEIN
+  {
+    int p = 65537; /* Fermat prime 2^16 + 1 (5-smooth Rader) */
+    size_t wr = fftpack_drffti_wsave_len(p);
+    size_t wc = fftpack_cffti_wsave_len(p);
+    if (wr == 0 || wr > 5u * (size_t)p) ok = 0;
+    if (wc == 0 || wc > 8u * (size_t)p) ok = 0;
+    float *w = (float *)malloc(wc * sizeof(float));
+    int ifac[FFTPACK_IFAC_LEN];
+    if (w != NULL) {
+      fftpack_drffti(p, w, ifac);
+      if (ifac[0] != p || ifac[1] != 1 || ifac[2] != p)
+        ok = 0;
+      free(w);
+    } else {
+      ok = 0;
+    }
+  }
+#endif
 
   return ok;
 }
@@ -751,10 +770,10 @@ int main(void) {
     {   28, "(4*7 gen+rad4)"         },
     {   29, "prime 29 avx-cross"     },
     {   30, "(2*3*5 mixed)"          },
-    {   31, "prime 31 avx-blue"      },
+    {   31, "prime 31 simd-cross"    },
     {   36, "(4*3*3 ido=9 rad4)"     },
-    {   37, "prime 37 simd-cross"    },
-    {   41, "prime 41 simd-blue"     },
+    {   37, "prime 37 simd-rader"    },
+    {   41, "prime 41 simd-rader"    },
     {   43, "prime 43 simd-blue"     },
     {   45, "(5*3*3 ido=9 rad5)"     },
     {   46, "sint n+1=47 blue"       },
@@ -768,26 +787,31 @@ int main(void) {
     {   84, "(4*3*7 ido/l1)"         },
     {   87, "3*29 avx-comp-cross"    },
     {   91, "(7*13 double gen)"      },
-    {   97, "(prime 97 bluestein)"   },
+    {   93, "3*31 simd-comp-cross"   },
+    {   97, "(prime 97 rader)"       },
     {  105, "(3*5*7 +generic)"       },
-    {  111, "3*37 simd-comp-cross"   },
+    {  111, "3*37 simd-comp-rader"   },
+    {  122, "(2*61 even rader)"      },
     {  125, "(5^3 ido=25)"           },
     {  128, "(pow2)"                 },
     {  129, "3*43 simd-comp-blue"    },
     {  141, "3*47 scalar-comp-cross" },
     {  143, "(11*13 double gen)"     },
-    {  162, "(sint n+1=163 peak)"    },
-    {  163, "(prime 163 peak)"       },
-    {  164, "(cost n-1=163 peak)"    },
+    {  162, "(sint n+1=163 rader)"   },
+    {  163, "(prime 163 rader)"      },
+    {  164, "(cost n-1=163 rader)"   },
     {  177, "3*59 odd comp blue"     },
-    {  183, "3*61 odd comp blue"     },
+    {  183, "3*61 odd comp rader"    },
     {  210, "(2*3*5*7 full mix)"     },
     {  237, "3*79 odd comp blue"     },
-    {  257, "(prime 257 bluestein)"  },
+    {  257, "(prime 257 rader)"      },
     {  329, "(7*47 gen+blue mix)"    },
     { 2209, "(47*47 double blue)"    },
+    { 2257, "(37*61 double rader)"   },
     { 2491, "(47*53 same-M blue)"    },
+    { 2867, "(47*61 blue+rader mix)" },
     { 3149, "(47*67 diff-M blue)"    },
+    { 4107, "(3*37*37 l1+ido rader)" },
     { 6627, "(3*47*47 l1+ido blue)"  },
     { 8549, "(83*103 odd comp blue)" }
   };

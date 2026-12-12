@@ -163,7 +163,7 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac);
 #    endif
 #  elif defined(FFTPACK_HAS_SIMD)
 #    ifndef BLUESTEIN_MIN_PRIME
-#      define BLUESTEIN_MIN_PRIME 37
+#      define BLUESTEIN_MIN_PRIME 31
 #    endif
 #  else
 #    ifndef BLUESTEIN_MIN_PRIME
@@ -173,6 +173,18 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac);
 
 #  if BLUESTEIN_MIN_PRIME < 7
 #    error "BLUESTEIN_MIN_PRIME must be >= 7 (radices 2, 3, 4, 5 are built-in)"
+#  endif
+
+/*
+ * Maximum prime using the 5-smooth Rader fast path (when p - 1 = 2^a 3^b 5^c).
+ * Capped at 2^20 by default so Rader's scatter/gather working set stays
+ * L3-resident; must not exceed 2^24 (16777216) so float perm indices are exact.
+ */
+#  ifndef RADER_MAX_PRIME
+#    define RADER_MAX_PRIME 1048576
+#  endif
+#  if RADER_MAX_PRIME > 16777216
+#    error "RADER_MAX_PRIME must be <= 16777216 (IEEE-754 float exact int cap)"
 #  endif
 
 /* Smallest 5-smooth integer (2^a * 3^b * 5^c) >= target */
@@ -200,6 +212,59 @@ static inline int fftpack_next_smooth5(int target) {
   return best;
 }
 
+/* True if odd prime ip uses the 5-smooth Rader fast path (ip - 1 = 2^a 3^b 5^c)
+   instead of zero-padded Bluestein */
+static inline int fftpack_is_rader_prime(int ip) {
+  if (ip < BLUESTEIN_MIN_PRIME || ip > RADER_MAX_PRIME)
+    return 0;
+  int m = ip - 1;
+  while ((m & 1) == 0) m >>= 1;
+  while (m % 3 == 0)   m /= 3;
+  while (m % 5 == 0)   m /= 5;
+  return m == 1;
+}
+
+/* Inner 5-smooth FFT length m for prime ip >= BLUESTEIN_MIN_PRIME:
+   m == ip - 1 (< ip) for Rader primes, or next_smooth5(2*ip - 1) (> ip)
+   for Bluestein primes */
+static inline int fftpack_conv_m(int ip) {
+  return fftpack_is_rader_prime(ip)
+             ? (ip - 1)
+             : fftpack_next_smooth5(2 * ip - 1);
+}
+
+/* Modular exponentiation (base^exp mod m) using 64-bit intermediate products */
+static inline int fftpack_powmod(int base, int exp, int mod) {
+  uint64_t res = 1u;
+  uint64_t b   = (uint64_t)(base % mod);
+  uint64_t m   = (uint64_t)mod;
+  while (exp > 0) {
+    if (exp & 1)
+      res = (res * b) % m;
+    b = (b * b) % m;
+    exp >>= 1;
+  }
+  return (int)res;
+}
+
+/* Smallest primitive root modulo odd prime ip when ip - 1 is 5-smooth
+   (distinct prime factors of ip - 1 are a subset of {2, 3, 5}) */
+static inline int fftpack_primitive_root_smooth5(int ip) {
+  int m = ip - 1;
+  int has3 = (m % 3 == 0);
+  int has5 = (m % 5 == 0);
+  for (int g = 2; g < ip; g++) {
+    if (fftpack_powmod(g, m / 2, ip) == 1)
+      continue;
+    if (has3 && fftpack_powmod(g, m / 3, ip) == 1)
+      continue;
+    if (has5 && fftpack_powmod(g, m / 5, ip) == 1)
+      continue;
+    return g;
+  }
+  return 2;
+}
+
 /* Largest prime factor >= BLUESTEIN_MIN_PRIME in ifac (primes >= 7 sit in
    ascending order at the end of ifac, so ifac[nf + 1] is largest), or 0 */
 static inline int fftpack_bluestein_max_prime(const int *ifac) {
@@ -208,6 +273,24 @@ static inline int fftpack_bluestein_max_prime(const int *ifac) {
     return 0;
   int last_ip = ifac[nf + 1];
   return (last_ip >= BLUESTEIN_MIN_PRIME) ? last_ip : 0;
+}
+
+/* Maximum inner 5-smooth FFT size m across all prime factors >=
+   BLUESTEIN_MIN_PRIME in ifac (handles mixed Rader + Bluestein composites) */
+static inline int fftpack_conv_max_m(const int *ifac) {
+  int nf = ifac[1];
+  int m_max = 0;
+  int prev_ip = 0;
+  for (int k = 0; k < nf; k++) {
+    int ip = ifac[k + 2];
+    if (ip >= BLUESTEIN_MIN_PRIME && ip != prev_ip) {
+      int m = fftpack_conv_m(ip);
+      if (m > m_max)
+        m_max = m;
+      prev_ip = ip;
+    }
+  }
+  return m_max;
 }
 
 /* Rounds a float count up to a multiple of 8 (32 bytes) for SIMD alignment */
@@ -222,32 +305,37 @@ static inline float *fftpack_align32(float *p) {
   return p + pad;
 }
 
-/* Scratch floats for Bluestein (a_buf + inner_ch + 32-byte alignment slack) */
+/* Scratch floats for Bluestein/Rader (a_buf + inner_ch + 32B alignment) */
 static inline size_t fftpack_blue_scratch_floats(int m_max) {
   return 4u * (size_t)m_max + 8u;
 }
 
-/* Per-prime Bluestein table size (wa_m + half-kernel_fft + half-chirp),
-   rounded up to a multiple of 8 floats (32 bytes) to preserve SIMD alignment */
+/* Per-prime complex table size (wa_m + half-kernel_fft + half-perm or
+   half-chirp), rounded up to 8 floats (32 bytes) for SIMD alignment */
 static inline size_t fftpack_blue_prime_floats(int ip, int m) {
-  size_t raw = 2u * (size_t)m + 2u * (size_t)(m / 2 + 1) + (size_t)(ip + 1);
+  size_t aux = (m == ip - 1) ? (size_t)(m / 2) : (size_t)(ip + 1);
+  size_t raw = 2u * (size_t)m + 2u * (size_t)(m / 2 + 1) + aux;
   return fftpack_round8(raw);
 }
 
 /* Scans odd prime factors >= 7 of nl (after 2, 3, 5 are stripped), sets
-   *p_max_out to the largest prime >= BLUESTEIN_MIN_PRIME (or 0), and returns
-   total per-prime Bluestein table floats. */
-static inline size_t fftpack_blue_scan_primes(int nl, int *p_max_out) {
+   *p_max_out and *m_max_out (0 if none >= BLUESTEIN_MIN_PRIME), and returns
+   total per-prime table floats. */
+static inline size_t fftpack_blue_scan_primes(int nl, int *p_max_out,
+                                              int *m_max_out) {
   int p_max = 0;
+  int m_max = 0;
   size_t per_prime = 0;
   for (int d = 7; nl > 1; d += 2) {
     if (d > nl / d)
       d = nl;
     if (nl % d == 0) {
       if (d >= BLUESTEIN_MIN_PRIME) {
-        int m = fftpack_next_smooth5(2 * d - 1);
+        int m = fftpack_conv_m(d);
         if (d > p_max)
           p_max = d;
+        if (m > m_max)
+          m_max = m;
         per_prime += fftpack_blue_prime_floats(d, m);
       }
       while (nl % d == 0)
@@ -255,6 +343,7 @@ static inline size_t fftpack_blue_scan_primes(int nl, int *p_max_out) {
     }
   }
   *p_max_out = p_max;
+  *m_max_out = m_max;
   return per_prime;
 }
 
@@ -281,6 +370,9 @@ void fftpack_blue_init_tables(int *ifac, float *blue_scratch,
 void fftpack_blue_exec_inplace(int ip, float *a_buf, float *inner_ch,
                                const float *chirp, const float *kernel_fft,
                                float *wa_m, const int *ifac_m, float isign);
+void fftpack_rader_conv_core(int m, float *a_buf, float *inner_ch,
+                             const float *kernel_fft, float *wa_m,
+                             const int *ifac_m, float isign);
 void fftpack_cfftf_real_prime(int n, float * FFTPACK_RESTRICT r,
                               float * FFTPACK_RESTRICT wsave,
                               const int * FFTPACK_RESTRICT ifac);

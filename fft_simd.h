@@ -300,6 +300,17 @@ static inline v4f v4f_swap_pairs(v4f a) {
 #endif
 }
 
+/* Negates complex pair 0 while keeping pair 1 unchanged: [-c0, +c1] */
+static inline v4f v4f_neg_pair0(v4f a) {
+#if defined(FFTPACK_SIMD_X86)
+  return _mm_xor_ps(a, _mm_setr_ps(-0.0f, -0.0f, 0.0f, 0.0f));
+#else
+  const uint32_t m_p0[4] = { 0x80000000u, 0x80000000u, 0u, 0u };
+  return vreinterpretq_f32_u32(
+      veorq_u32(vreinterpretq_u32_f32(a), vld1q_u32(m_p0)));
+#endif
+}
+
 /* Duplicates lower 2 floats into pairs: [a, b, c, d] -> [a, a, b, b] */
 static inline v4f v4f_dup_lo(v4f a) {
 #if defined(FFTPACK_SIMD_X86)
@@ -539,6 +550,12 @@ static inline v8f v8f_conj(v8f a) {
 static inline v8f v8f_rev_pairs(v8f a) {
   v8f sw = _mm256_permute_ps(a, _MM_SHUFFLE(1, 0, 3, 2));
   return _mm256_permute2f128_ps(sw, sw, 0x01);
+}
+
+/* Negates complex pairs 0 and 2: [-c0, +c1, -c2, +c3] */
+static inline v8f v8f_neg_even_pairs(v8f a) {
+  return _mm256_xor_ps(a,
+      _mm256_setr_ps(-0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f));
 }
 
 /* Standard complex multiply (isign = +1) for 4 interleaved complex pairs */

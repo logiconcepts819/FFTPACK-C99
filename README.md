@@ -8,8 +8,8 @@
 A complete, standalone, `goto`-free, thread-safe C99 port of Paul N.
 Swarztrauber's public-domain **FFTPACK** library, modernized from Christopher
 "Monty" Montgomery's 1996 OggSquish C translation and extended with
-$O(n \log n)$ 5-smooth Bluestein transforms across all seven FFTPACK transform
-families.
+$O(n \log n)$ hybrid 5-smooth Rader and Bluestein transforms across all seven
+FFTPACK transform families.
 
 ## Features
 
@@ -20,10 +20,10 @@ families.
   mixed-radix butterflies for radices `2`, `3`, `4`, and `5` (`dradf2`–`dradf5`,
   `dradb2`–`dradb5`, `pass2`–`pass5`), general prime-factor passes for small
   primes (`dradfg`, `dradbg`, `passg`), and automatic 5-smooth
-  ($2^a \cdot 3^b \cdot 5^c$) Bluestein chirp-z convolution for prime factors
-  $\ge 29$ with AVX, $\ge 37$ with 128-bit SIMD, or $\ge 47$ in scalar mode
-  (including shifted sub-transform lengths $n - 1$ in `cost` and $n + 1$ in
-  `sint`).
+  ($2^a \cdot 3^b \cdot 5^c$) Rader cyclic convolution (when $p - 1$ is
+  5-smooth) or Bluestein chirp-z convolution for prime factors $\ge 29$ with
+  AVX, $\ge 31$ with 128-bit SIMD, or $\ge 47$ in scalar mode (including
+  shifted sub-transform lengths $n - 1$ in `cost` and $n + 1$ in `sint`).
 * **Thread-safe & portable:** No mutable `static` locals, zero `goto`
   statements, strict `-Wall -Wextra -pedantic` C99 compliance, and
   cross-platform shared library export macros (`FFTPACK_API`). Note that all
@@ -38,20 +38,26 @@ families.
 ## Performance & Algorithm Architecture
 
 - **Pure Prime Lengths (`n = p`)**: Uses classic $O(p^2)$ `passg` / `dradfg`
-  for small primes (`p < BLUESTEIN_MIN_PRIME`) and switches to Bluestein's
-  algorithm with 5-smooth zero-padded convolution ($M \ge 2p - 1$, decomposed
-  into radices $\lbrace 2, 3, 4, 5 \rbrace$) for larger primes. By default,
-  `BLUESTEIN_MIN_PRIME` is `29` with 256-bit AVX, `37` with 128-bit SIMD, and
-  `47` in scalar mode (overridable via `-DBLUESTEIN_MIN_PRIME=...`).
+  for small primes (`p < BLUESTEIN_MIN_PRIME`). For larger primes:
+  - **5-Smooth Rader Fast Path** ($p - 1 = 2^a \cdot 3^b \cdot 5^c$,
+    $p \le \text{1,048,576}$): Evaluates an exact cyclic convolution of length
+    $m = p - 1$ with no zero-padding—using a single-real-RFFT Hartley kernel
+    (`~4.5p` `wsave` floats) for `rfft` and a half-permutation/half-kernel
+    complex convolution (`~7.5p` `wsave` floats) for `cfft`.
+  - **5-Smooth Bluestein Fallback** (all other primes): Zero-pads to
+    $M \ge 2p - 1$ decomposed into radices $\lbrace 2, 3, 4, 5 \rbrace$. By
+    default, `BLUESTEIN_MIN_PRIME` is `29` with 256-bit AVX, `31` with 128-bit
+    SIMD, and `47` in scalar mode (overridable via
+    `-DBLUESTEIN_MIN_PRIME=...` and `-DRADER_MAX_PRIME=...`).
 - **Composite Lengths with Large Prime Factors (`n = r * p`)**:
-  - For complex transforms (`cfft`), `cffti` emits Bluestein steps
+  - For complex transforms (`cfft`), `cffti` emits Rader or Bluestein steps
     (`passg_bluestein`) for any prime factor `p >= BLUESTEIN_MIN_PRIME` while
     keeping Stockham radix-`2, 3, 4, 5` passes for small factors.
   - For even real transforms (`n = 2k`) with a large prime factor, `rfft` runs
     an in-place length-`k` complex FFT directly on `r` followed by a vectorized
     real-unpack/pack pass.
   - For odd composite real transforms (`rfft`, `cosq`, `sinq`, `cost`, `sint`),
-    `drftf1` / `drftb1` invoke native Hermitian-aware Bluestein passes
+    `drftf1` / `drftb1` invoke native Hermitian-aware Rader/Bluestein passes
     (`dradfg_bluestein` / `dradbg_bluestein`) for `p >= BLUESTEIN_MIN_PRIME`
     while keeping real radix-`3, 5` and small-prime passes for all smaller
     factors, using the same unified `BLUESTEIN_MIN_PRIME` threshold.
@@ -73,10 +79,10 @@ families.
 | `fftpack_c99.h` | Public API, `*_wsave_len(n)` queries, and `FFTPACK_API` |
 | `fft_internal.h` | Internal macros (`BLUESTEIN_MIN_PRIME`) & private helpers |
 | `fft_simd.h` | 128-bit SSE2/SSE3, 256-bit AVX/AVX2+FMA & NEON SIMD helpers |
-| `fft.c` | Real (`rfft`), `cosq`, and Hermitian Bluestein passes |
-| `cfft.c` | Complex (`cfft`) transforms and 5-smooth Bluestein kernels |
+| `fft.c` | Real (`rfft`), `cosq`, and Hermitian Rader/Bluestein passes |
+| `cfft.c` | Complex (`cfft`) transforms and 5-smooth Rader/Bluestein |
 | `trigfft.c` | Quarter-wave sine (`sinq`), `cost`, `sint`, and `ezfft` |
-| `test_fft.c` | 64-length (4-profile) test suite vs. double DFT/DCT oracle |
+| `test_fft.c` | 69-length (4-profile) test suite vs. double DFT/DCT oracle |
 | `bench_fft.c` | Single forward `rfft` and `cfft` latency microbenchmark |
 | `Makefile` | Builds static/shared libraries, tests, and benchmarks |
 
@@ -86,36 +92,38 @@ Single forward `rfft` latency measured on the same x86-64 machine (`-O2`,
 pinned to a single performance core):
 
 - **Classic**: `-DFFTPACK_NO_BLUESTEIN -DFFTPACK_NO_SIMD` (`make bench-classic`)
-- **Scalar**: Bluestein enabled, `-DFFTPACK_NO_SIMD` (`make bench-scalar`)
-- **128-bit SSE3**: Bluestein + `-msse3` (`make bench`)
-- **256-bit AVX2+FMA**: Bluestein + `-mavx2 -mfma` (`make bench-avx2`)
+- **Scalar**: Rader/Bluestein enabled, `-DFFTPACK_NO_SIMD` (`make bench-scalar`)
+- **128-bit SSE3**: Rader/Bluestein + `-msse3` (`make bench`)
+- **256-bit AVX2+FMA**: Rader/Bluestein + `-mavx2 -mfma` (`make bench-avx2`)
 
 | `n` | Category | Classic | Scalar | SSE3 | AVX2+FMA | Speedup |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
 |`29`|Prime (AVX cross)|0.34 μs|0.32 μs|0.32 μs|**0.13 μs**|**2.6x**|
-|`37`|Prime (SIMD cross)|0.55 μs|0.57 μs|0.23 μs|**0.18 μs**|**3.1x**|
+|`31`|Prime (SIMD cross)|0.37 μs|0.37 μs|0.11 μs|**0.11 μs**|**3.4x**|
+|`37`|Prime (SIMD Rader)|0.55 μs|0.56 μs|0.12 μs|**0.12 μs**|**4.6x**|
 |`47`|Prime (scalar cross)|0.91 μs|0.50 μs|0.24 μs|**0.15 μs**|**6.1x**|
 |`53`|Prime (Bluestein)|1.18 μs|0.62 μs|0.29 μs|**0.17 μs**|**6.9x**|
-|`61`|Prime (Bluestein)|1.58 μs|0.78 μs|0.39 μs|**0.26 μs**|**6.1x**|
+|`61`|Prime (Rader)|1.58 μs|0.21 μs|0.17 μs|**0.17 μs**|**9.3x**|
 |`87`|`3*29` (AVX cross)|0.47 μs|0.47 μs|0.45 μs|**0.33 μs**|**1.4x**|
-|`111`|`3*37` (SIMD cross)|0.76 μs|0.77 μs|0.54 μs|**0.40 μs**|**1.9x**|
-|`127`|Prime (Bluestein)|7.18 μs|1.44 μs|0.62 μs|**0.37 μs**|**19.4x**|
-|`141`|`3*47` (scalar cross)|1.22 μs|1.19 μs|0.58 μs|**0.38 μs**|**3.2x**|
-|`177`|`3*59` odd comp|1.91 μs|1.47 μs|0.78 μs|**0.55 μs**|**3.5x**|
-|`237`|`3*79` odd comp|3.40 μs|1.96 μs|1.02 μs|**0.72 μs**|**4.7x**|
-|`257`|Prime (Bluestein)|30.07 μs|3.76 μs|1.83 μs|**1.14 μs**|**26.4x**|
-|`509`|Prime (Bluestein)|118.20 μs|7.11 μs|3.02 μs|**1.74 μs**|**67.9x**|
-|`1009`|Prime (Bluestein)|466.58 μs|18.12 μs|8.64 μs|**5.28 μs**|**88.4x**|
-|`3149`|`47*67` odd comp|41.27 μs|40.02 μs|20.79 μs|**14.14 μs**|**2.9x**|
-|`4099`|Prime (Bluestein)|7.80 ms|83.54 μs|39.47 μs|**31.80 μs**|**245x**|
-|`8198`|`2*4099` even blue|8.29 ms|89.31 μs|42.07 μs|**33.47 μs**|**248x**|
-|`16411`|Prime (Bluestein)|125.06 ms|429.95 μs|208.82 μs|**170.17 μs**|**735x**|
-|`65536`|Pow2 ($2^{16}$)|156.65 μs|161.86 μs|85.36 μs|**84.88 μs**|**1.8x**|
-|`65537`|Prime ($2^{16}+1$)|1.99 s|1.78 ms|916.32 μs|**915.94 μs**|**2,172x**|
+|`93`|`3*31` (SIMD cross)|0.55 μs|0.55 μs|0.28 μs|**0.25 μs**|**2.2x**|
+|`111`|`3*37` (SIMD Rader)|0.76 μs|0.77 μs|0.30 μs|**0.24 μs**|**3.2x**|
+|`127`|Prime (Bluestein)|7.18 μs|1.44 μs|0.63 μs|**0.37 μs**|**19.4x**|
+|`141`|`3*47` (scalar cross)|1.22 μs|1.19 μs|0.58 μs|**0.39 μs**|**3.1x**|
+|`177`|`3*59` odd comp|1.91 μs|1.50 μs|0.77 μs|**0.57 μs**|**3.4x**|
+|`237`|`3*79` odd comp|3.40 μs|1.97 μs|1.02 μs|**0.73 μs**|**4.7x**|
+|`257`|Prime (Rader)|30.07 μs|0.85 μs|0.55 μs|**0.49 μs**|**61.4x**|
+|`509`|Prime (Bluestein)|118.20 μs|7.11 μs|3.03 μs|**1.74 μs**|**67.9x**|
+|`1009`|Prime (Bluestein)|466.58 μs|18.21 μs|8.62 μs|**5.29 μs**|**88.2x**|
+|`3149`|`47*67` odd comp|41.27 μs|40.19 μs|20.77 μs|**14.39 μs**|**2.9x**|
+|`4099`|Prime (Bluestein)|7.80 ms|83.68 μs|39.59 μs|**31.73 μs**|**246x**|
+|`8198`|`2*4099` even blue|8.29 ms|89.47 μs|42.08 μs|**33.25 μs**|**249x**|
+|`16411`|Prime (Bluestein)|125.06 ms|431.22 μs|209.38 μs|**178.91 μs**|**699x**|
+|`65536`|Pow2 ($2^{16}$)|156.65 μs|156.86 μs|85.78 μs|**85.13 μs**|**1.8x**|
+|`65537`|$2^{16}+1$ (Rader)|1.99 s|459.49 μs|**305.77 μs**|306.47 μs|**6,508x**|
 
 *Note:* Speedup compares the fastest SIMD column against Classic. For
-L1/L2-resident compute-bound lengths (`29`–`16411`), AVX2+FMA adds
-**1.2x–2.5x** over 128-bit SSE3; at larger memory-bandwidth-bound lengths
+L1/L2-resident compute-bound lengths (`29`–`16411`), AVX2+FMA is up to **2.5x**
+faster than 128-bit SSE3; at larger memory-bandwidth-bound lengths
 (`>= 65536`), SSE3 and AVX2+FMA converge near cache/memory bandwidth limits.
 
 ## API & Buffer Sizing Reference
@@ -126,11 +134,12 @@ scratch memory during forward and backward passes (so `wsave` is not thread-safe
 to share concurrently without per-thread buffers), while `ifac` and the
 precomputed twiddle/chirp tables remain read-only after `*i()`. When all prime
 factors of the underlying transform length are below `BLUESTEIN_MIN_PRIME`
-(`29` with AVX, `37` with 128-bit SIMD, `47` in scalar mode), `wsave` matches
+(`29` with AVX, `31` with 128-bit SIMD, `47` in scalar mode), `wsave` matches
 the classic FFTPACK sizes below; for arbitrary lengths that may include larger
 prime factors, call the corresponding `fftpack_*_wsave_len(n)` helper to query
-the exact required `float` element count (guaranteed $\le 19 \cdot n$ across all
-seven transform families).
+the exact required `float` element count (as low as `~4.5n` for `rfft` and
+`~7.5n` for `cfft` on 5-smooth Rader primes, and guaranteed $\le 19 \cdot n$
+across all seven transform families).
 
 For all routines, `ifac` requires **`int ifac[FFTPACK_IFAC_LEN]`** (`140`
 integers), supporting transform lengths up to **`FFTPACK_MAX_N`** (or
@@ -244,7 +253,7 @@ void run_ezfft(int n, const float *input, float *reconstructed) {
 | `make` | Builds `libfft.a`, shared library, and `test_fft` |
 | `make static` | Builds only the static library (`libfft.a`) |
 | `make shared` | Builds only the shared library (`.so` / `.dylib` / `.dll`) |
-| `make test` | Runs the 64-length (4-profile) numerical verification suite |
+| `make test` | Runs the 69-length (4-profile) numerical verification suite |
 | `make test-avx2` | Builds and runs the test suite with `-mavx2 -mfma` |
 | `make test-arm64` | Cross-compiles and runs tests under QEMU ARM64 |
 | `make bench` | Builds and runs `bench_fft` with Bluestein and SSE3 SIMD |
