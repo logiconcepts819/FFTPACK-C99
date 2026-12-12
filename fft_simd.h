@@ -616,6 +616,16 @@ static inline void v8f_deinterleave(const float *p, v8f *re, v8f *im) {
   *im = _mm256_shuffle_ps(lo, hi, _MM_SHUFFLE(3, 1, 3, 1));
 }
 
+/* Linear-order reversed de-interleave: re=[r7..r0], im=[i7..i0] */
+static inline void v8f_deinterleave_rev(const float *p, v8f *re, v8f *im) {
+  v8f v0 = _mm256_loadu_ps(p);
+  v8f v1 = _mm256_loadu_ps(p + 8);
+  v8f hi = _mm256_permute2f128_ps(v1, v0, 0x31);
+  v8f lo = _mm256_permute2f128_ps(v1, v0, 0x20);
+  *re = _mm256_shuffle_ps(hi, lo, _MM_SHUFFLE(0, 2, 0, 2));
+  *im = _mm256_shuffle_ps(hi, lo, _MM_SHUFFLE(1, 3, 1, 3));
+}
+
 /* Linear-order interleave store from re=[r0..r7], im=[i0..i7] */
 static inline void v8f_interleave_store(float *p, v8f re, v8f im) {
   v8f lo = _mm256_unpacklo_ps(re, im); /* [r0,i0,r1,i1 | r4,i4,r5,i5] */

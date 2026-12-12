@@ -50,21 +50,24 @@ extern "C" {
 #endif
 
 /*
- * Maximum supported transform length n without signed 32-bit int index overflow
- * or size_t * sizeof(float) byte-count overflow (both bounds apply regardless
- * of whether FFTPACK_NO_BLUESTEIN is defined so ABI limits stay uniform):
- *   - 64-bit: bounded by 2 * p + 4 * next_smooth5(2 * p - 1) <= INT32_MAX
- *     for the smallest prime p > n (in fftpack_cffti_wsave_len).
+ * Maximum supported transform length n without signed 32-bit int index
+ * overflow, size_t * sizeof(float) byte-count overflow, or ifac overflow
+ * (both bounds apply regardless of FFTPACK_NO_BLUESTEIN so ABI limits stay
+ * uniform):
+ *   - 64-bit: 7 * 11 * 13 * 17 * 19 * 23 * 29 - 1 = 215,656,440 (ensures at
+ *     most 6 distinct Bluestein primes >= 7 fit in FFTPACK_IFAC_LEN = 140,
+ *     and stays well below the 4 * next_smooth5(2 * p - 1) <= INT32_MAX
+ *     signed-index ceiling of 265,720,500).
  *   - 32-bit: bounded so fftpack_dsinti_wsave_len(n) * sizeof(float) <=
- *     SIZE_MAX for all n <= FFTPACK_MAX_N - 1 (n = 43,740,006 would require
- *     prime n + 1 = 43,740,007; worst valid case is n = 43,739,952 with prime
- *     n + 1 = 43,739,953, yielding 1,071,629,599 floats <= UINT32_MAX / 4).
+ *     SIZE_MAX for all n <= FFTPACK_MAX_N - 1 (n = 64,800,036 would require
+ *     prime n + 1 = 64,800,037; worst valid case is n = 64,799,952 with prime
+ *     n + 1 = 64,799,953, yielding 1,069,199,897 floats <= UINT32_MAX / 4).
  *   - Note: single-precision float accumulation precision degrades above ~2^24.
  */
 #if SIZE_MAX < 0xFFFFFFFFFFFFFFFFULL
-#define FFTPACK_MAX_N 43740006
+#define FFTPACK_MAX_N 64800036
 #else
-#define FFTPACK_MAX_N 213778462
+#define FFTPACK_MAX_N 215656440
 #endif
 
 /*
@@ -74,7 +77,7 @@ extern "C" {
  *   entries caching the 5-smooth convolution factorizations ifac_m for each
  *   distinct Bluestein prime factor dividing n. At most 5 distinct primes
  *   >= 29 (and at most 6 distinct primes >= 7, since 7*11*13*17*19*23*29 >
- *   213,778,462) can divide n <= FFTPACK_MAX_N, so 140 covers all default
+ *   215,656,440) can divide n <= FFTPACK_MAX_N, so 140 covers all default
  *   AVX/SIMD/scalar thresholds and any custom -DBLUESTEIN_MIN_PRIME >= 7
  *   override.
  */
@@ -104,12 +107,12 @@ FFTPACK_API size_t fftpack_ezffti_wsave_len(int n);
 /*
  * Buffer Sizing Requirements (for transform length n):
  *   (When Bluestein dispatch is active, worst-case bounds below apply across
- *   all 1 <= n <= FFTPACK_MAX_N; at most float[27 * n] overall.)
+ *   all 1 <= n <= FFTPACK_MAX_N; at most float[19 * n] overall.)
  *
  *   Real FFT (fftpack_drffti / fftpack_drfftf / fftpack_drfftb):
  *     - wsave: float[fftpack_drffti_wsave_len(n)]
  *              (equals float[2 * n] when Bluestein dispatch is inactive;
- *               at most float[24 * n] when Bluestein dispatch is active)
+ *               at most float[17 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]  (supports n up to FFTPACK_MAX_N via
  *                                      prime factorization)
  *
@@ -117,7 +120,7 @@ FFTPACK_API size_t fftpack_ezffti_wsave_len(int n);
  *                                  fftpack_dcosqb):
  *     - wsave: float[fftpack_dcosqi_wsave_len(n)]
  *              (equals float[3 * n] when Bluestein dispatch is inactive;
- *               at most float[25 * n] when Bluestein dispatch is active)
+ *               at most float[18 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  */
 
@@ -137,7 +140,7 @@ FFTPACK_API void fftpack_dcosqb(int n, float *x, float *wsave, int *ifac);
  *     - c:     float[2 * n] (interleaved real/imaginary pairs)
  *     - wsave: float[fftpack_cffti_wsave_len(n)]
  *              (equals float[4 * n] when Bluestein dispatch is inactive;
- *               at most float[24 * n] when Bluestein dispatch is active)
+ *               at most float[17 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  */
 FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac);
@@ -150,26 +153,26 @@ FFTPACK_API void fftpack_cfftb(int n, float *c, float *wsave, int *ifac);
  *   Quarter-Wave Sine (fftpack_dsinqi / fftpack_dsinqf / fftpack_dsinqb):
  *     - wsave: float[fftpack_dsinqi_wsave_len(n)]
  *              (equals float[3 * n] when Bluestein dispatch is inactive;
- *               at most float[25 * n] when Bluestein dispatch is active)
+ *               at most float[18 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  *
  *   Even Discrete Cosine (fftpack_dcosti / fftpack_dcost):
  *     - wsave: float[fftpack_dcosti_wsave_len(n)]
  *              (equals float[3 * n] when Bluestein dispatch is inactive for
- *               n - 1; at most float[25 * n] when active)
+ *               n - 1; at most float[18 * n] when active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  *
  *   Odd Discrete Sine (fftpack_dsinti / fftpack_dsint):
  *     - wsave: float[fftpack_dsinti_wsave_len(n)]
- *              (equals float[(9 * n) / 2 + 4] when Bluestein dispatch is
- *               inactive for n + 1; at most float[27 * n] when active)
+ *              (equals float[(7 * n) / 2 + 3] when Bluestein dispatch is
+ *               inactive for n + 1; at most float[19 * n] when active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  *
  *   Simplified Real FFT (fftpack_ezffti / fftpack_ezfftf / fftpack_ezfftb):
  *     - a, b:  float[n / 2 + 1]
  *     - wsave: float[fftpack_ezffti_wsave_len(n)]
  *              (equals float[3 * n] when Bluestein dispatch is inactive;
- *               at most float[25 * n] when Bluestein dispatch is active)
+ *               at most float[18 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  */
 

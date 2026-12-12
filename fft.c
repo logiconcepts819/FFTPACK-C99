@@ -106,6 +106,7 @@ static size_t cffti_wsave_len_ifac(int n, const int *ifac) {
   int nf = ifac[1];
   if (nf <= 0 || ifac[nf + 1] < BLUESTEIN_MIN_PRIME)
     return (size_t)(4 * n);
+  int p_max = ifac[nf + 1];
   int m_max = ifac[FFTPACK_IFAC_MMAX_SLOT];
   size_t per_prime = 0;
   int prev_ip = 0;
@@ -115,11 +116,15 @@ static size_t cffti_wsave_len_ifac(int n, const int *ifac) {
     if (ip >= BLUESTEIN_MIN_PRIME && ip != prev_ip) {
       blue_idx++;
       int m = FFTPACK_IFAC_SUB(ifac, blue_idx)[0];
-      per_prime += (size_t)(2 * ip + 4 * m);
+      per_prime += fftpack_blue_prime_floats(ip, m);
       prev_ip = ip;
     }
   }
-  return (size_t)(4 * n) + (size_t)(4 * m_max) + per_prime;
+  size_t scratch = fftpack_blue_scratch_floats(m_max);
+  if (nf == 1)
+    return scratch + per_prime;
+  size_t wa_len = fftpack_round8((size_t)(2 * (n - p_max)));
+  return (size_t)(2 * n) + wa_len + scratch + per_prime;
 }
 #endif
 
@@ -170,7 +175,8 @@ FFTPACK_API size_t fftpack_drffti_wsave_len(int n) {
 #ifndef FFTPACK_NO_BLUESTEIN
   switch (rfft_bluestein_mode(n)) {
   case RFFT_MODE_EVEN_BLUESTEIN:
-    return (size_t)(2 * n) + fftpack_cffti_wsave_len(n / 2);
+    return (size_t)n + (size_t)(2 * ((n / 2) / 2)) +
+           fftpack_cffti_wsave_len(n / 2);
   case RFFT_MODE_ODD_PRIME:
     return fftpack_cffti_wsave_len(n);
   case RFFT_MODE_ODD_COMPOSITE:
@@ -191,7 +197,8 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac) {
 #else
   switch (rfft_bluestein_mode_ifac(n, ifac)) {
   case RFFT_MODE_EVEN_BLUESTEIN:
-    return (size_t)(2 * n) + cffti_wsave_len_ifac(n / 2, ifac);
+    return (size_t)n + (size_t)(2 * ((n / 2) / 2)) +
+           cffti_wsave_len_ifac(n / 2, ifac);
   case RFFT_MODE_ODD_PRIME:
     return cffti_wsave_len_ifac(n, ifac);
   case RFFT_MODE_ODD_COMPOSITE:
@@ -211,13 +218,14 @@ FFTPACK_API void fftpack_drffti(int n, float *wsave, int *ifac) {
   case RFFT_MODE_EVEN_BLUESTEIN: {
     static const double pi = 3.14159265358979323846264338327950288;
     int k = n / 2;
+    int half_k = k / 2;
     float *wa_half = wsave + n;
-    for (int m = 0; m < k; m++) {
+    for (int m = 1; m <= half_k; m++) {
       double angle = pi * (double)m / (double)k;
-      wa_half[2 * m]     = (float)cos(angle);
-      wa_half[2 * m + 1] = (float)sin(angle);
+      wa_half[2 * (m - 1)]     = (float)cos(angle);
+      wa_half[2 * (m - 1) + 1] = (float)sin(angle);
     }
-    fftpack_cffti(k, wsave + 2 * n, ifac);
+    fftpack_cffti(k, wa_half + 2 * half_k, ifac);
     return;
   }
   case RFFT_MODE_ODD_PRIME:
@@ -1520,16 +1528,16 @@ static inline void drftf1(int n, float * FFTPACK_RESTRICT c,
 #ifndef FFTPACK_NO_BLUESTEIN
 static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
   int k = n / 2;
+  int half_k = k / 2;
   float *c       = wsave;
   float *wa_half = wsave + n;
   memcpy(c, r, (size_t)n * sizeof(float));
-  fftpack_cfftf(k, c, wsave + 2 * n, ifac);
+  fftpack_cfftf(k, c, wa_half + 2 * half_k, ifac);
 
   float z0_re = c[0], z0_im = c[1];
   r[0]     = z0_re + z0_im;
   r[n - 1] = z0_re - z0_im;
 
-  int half_k = k / 2;
   int m = 1;
 #ifdef FFTPACK_HAS_AVX
   {
@@ -1540,7 +1548,7 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
       v8f a_r, a_i, b_r, b_i, w_r, w_i;
       v8f_deinterleave_blk(c + 2 * m, &a_r, &a_i);
       v8f_deinterleave_rev_blk(c + 2 * mc_base, &b_r, &b_i);
-      v8f_deinterleave_blk(wa_half + 2 * m, &w_r, &w_i);
+      v8f_deinterleave_blk(wa_half + 2 * (m - 1), &w_r, &w_i);
 
       v8f sum_r  = v8f_mul(vhalf8, v8f_add(a_r, b_r));
       v8f sum_i  = v8f_mul(vhalf8, v8f_add(a_i, b_i));
@@ -1566,7 +1574,7 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
       v4f a_r, a_i, b_r, b_i, w_r, w_i;
       v4f_deinterleave(c + 2 * m, &a_r, &a_i);
       v4f_deinterleave_rev(c + 2 * mc_base, &b_r, &b_i);
-      v4f_deinterleave(wa_half + 2 * m, &w_r, &w_i);
+      v4f_deinterleave(wa_half + 2 * (m - 1), &w_r, &w_i);
 
       v4f sum_r  = v4f_mul(vhalf, v4f_add(a_r, b_r));
       v4f sum_i  = v4f_mul(vhalf, v4f_add(a_i, b_i));
@@ -1593,8 +1601,8 @@ static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     float diff_re = 0.5f * (a_re - b_re);
     float diff_im = 0.5f * (a_im - b_im);
 
-    float wr = wa_half[2 * m];
-    float wi = wa_half[2 * m + 1];
+    float wr = wa_half[2 * (m - 1)];
+    float wi = wa_half[2 * (m - 1) + 1];
     float tw_re = wr * sum_im  - wi * diff_re;
     float tw_im = -wr * diff_re - wi * sum_im;
 
@@ -3047,13 +3055,13 @@ static inline void drftb1(int n, float * FFTPACK_RESTRICT c,
 #ifndef FFTPACK_NO_BLUESTEIN
 static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
   int k = n / 2;
+  int half_k = k / 2;
   float *c       = wsave;
   float *wa_half = wsave + n;
 
   c[0] = r[0] + r[n - 1];
   c[1] = r[0] - r[n - 1];
 
-  int half_k = k / 2;
   int m = 1;
 #ifdef FFTPACK_HAS_AVX
   {
@@ -3064,7 +3072,7 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
       v8f_deinterleave_blk(r + 2 * m - 1, &x_r, &x_i);
       v8f_deinterleave_rev_blk(r + 2 * mc_base - 1, &xc_r, &xc_im_raw);
       v8f xc_i = v8f_neg(xc_im_raw);
-      v8f_deinterleave_blk(wa_half + 2 * m, &w_r, &w_i);
+      v8f_deinterleave_blk(wa_half + 2 * (m - 1), &w_r, &w_i);
 
       v8f even_r = v8f_add(x_r, xc_r);
       v8f even_i = v8f_add(x_i, xc_i);
@@ -3090,7 +3098,7 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
       v4f_deinterleave(r + 2 * m - 1, &x_r, &x_i);
       v4f_deinterleave_rev(r + 2 * mc_base - 1, &xc_r, &xc_im_raw);
       v4f xc_i = v4f_neg(xc_im_raw);
-      v4f_deinterleave(wa_half + 2 * m, &w_r, &w_i);
+      v4f_deinterleave(wa_half + 2 * (m - 1), &w_r, &w_i);
 
       v4f even_r = v4f_add(x_r, xc_r);
       v4f even_i = v4f_add(x_i, xc_i);
@@ -3119,8 +3127,8 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     float odd_re  = x_re - xc_re;
     float odd_im  = x_im - xc_im;
 
-    float wr = wa_half[2 * m];
-    float wi = wa_half[2 * m + 1];
+    float wr = wa_half[2 * (m - 1)];
+    float wi = wa_half[2 * (m - 1) + 1];
     float rot_re = wr * odd_re - wi * odd_im;
     float rot_im = wr * odd_im + wi * odd_re;
 
@@ -3130,7 +3138,7 @@ static void drfftb_even_bluestein(int n, float *r, float *wsave, int *ifac) {
     c[2 * mc + 1] = -even_im + rot_re;
   }
 
-  fftpack_cfftb(k, c, wsave + 2 * n, ifac);
+  fftpack_cfftb(k, c, wa_half + 2 * half_k, ifac);
 
   memcpy(r, c, (size_t)n * sizeof(float));
 }

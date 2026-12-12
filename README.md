@@ -101,15 +101,15 @@ pinned to a single performance core):
 |`509`|Prime (Bluestein)|118.23 μs|7.09 μs|2.97 μs|**1.72 μs**|**68.7x**|
 |`1009`|Prime (Bluestein)|466.82 μs|18.20 μs|8.56 μs|**5.42 μs**|**86.1x**|
 |`4099`|Prime (Bluestein)|7.80 ms|83.34 μs|39.25 μs|**31.23 μs**|**250x**|
-|`8198`|`2*4099` even blue|8.47 ms|90.44 μs|**42.34 μs**|44.16 μs|**200x**|
-|`16411`|Prime (Bluestein)|125.15 ms|432.93 μs|208.52 μs|**171.76 μs**|**729x**|
+|`8198`|`2*4099` even blue|8.47 ms|90.44 μs|42.63 μs|**33.64 μs**|**252x**|
+|`16411`|Prime (Bluestein)|125.15 ms|432.93 μs|208.52 μs|**169.38 μs**|**739x**|
 |`65536`|Pow2 ($2^{16}$)|154.94 μs|157.02 μs|86.11 μs|**84.86 μs**|**1.8x**|
-|`65537`|Prime ($2^{16}+1$)|1.99 s|1.77 ms|**898.34 μs**|912.58 μs|**2,215x**|
+|`65537`|Prime ($2^{16}+1$)|1.99 s|1.77 ms|**897.19 μs**|924.55 μs|**2,218x**|
 
 *Note:* Speedup compares the fastest SIMD column against Classic. For
-L1/L2-resident compute-bound lengths (`29`–`4099`), AVX2+FMA adds **1.3x–3.4x**
-over 128-bit SSE3; at larger memory-bandwidth-bound lengths (`>= 8198`), SSE3
-and AVX2+FMA converge near cache/memory bandwidth limits.
+L1/L2-resident compute-bound lengths (`29`–`16411`), AVX2+FMA adds
+**1.2x–3.4x** over 128-bit SSE3; at larger memory-bandwidth-bound lengths
+(`>= 65536`), SSE3 and AVX2+FMA converge near cache/memory bandwidth limits.
 
 ## API & Buffer Sizing Reference
 
@@ -122,26 +122,26 @@ factors of the underlying transform length are below `BLUESTEIN_MIN_PRIME`
 (`29` with AVX, `37` with 128-bit SIMD, `47` in scalar mode), `wsave` matches
 the classic FFTPACK sizes below; for arbitrary lengths that may include larger
 prime factors, call the corresponding `fftpack_*_wsave_len(n)` helper to query
-the exact required `float` element count (guaranteed $\le 27 \cdot n$ across all
+the exact required `float` element count (guaranteed $\le 19 \cdot n$ across all
 seven transform families).
 
 For all routines, `ifac` requires **`int ifac[FFTPACK_IFAC_LEN]`** (`140`
 integers), supporting transform lengths up to **`FFTPACK_MAX_N`**:
 
-* **64-bit platforms (`SIZE_MAX >= 2^64 - 1`):** $1 \le n \le 213{,}778{,}462$
-  (bounded by signed 32-bit internal indexing).
-* **32-bit platforms (`SIZE_MAX < 2^64 - 1`):** $1 \le n \le 43{,}740{,}006$
+* **64-bit platforms (`SIZE_MAX >= 2^64 - 1`):** $1 \le n \le 215{,}656{,}440$
+  (bounded by `FFTPACK_IFAC_LEN` and signed 32-bit internal indexing).
+* **32-bit platforms (`SIZE_MAX < 2^64 - 1`):** $1 \le n \le 64{,}800{,}036$
   (bounded so `wsave_len * sizeof(float)` fits within a 4 GiB address space).
 
 | Family | `fftpack_*` | `*_wsave_len(n)` | Classic | Bluestein | Scale |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Real FFT** | `drffti/f/b` | `drffti` | `2*n` | $\le 24n$ | `/ n` |
-| **Complex FFT** | `cffti/f/b` | `cffti` | `4*n` | $\le 24n$ | `/ n` |
-| **Quarter Cosine** | `dcosqi/f/b` | `dcosqi` | `3*n` | $\le 25n$ | `/ 4n` |
-| **Quarter Sine** | `dsinqi/f/b` | `dsinqi` | `3*n` | $\le 25n$ | `/ 4n` |
-| **Even Cosine** | `dcosti/f` | `dcosti` | `3*n` | $\le 25n$ | `/ 2(n-1)` |
-| **Odd Sine** | `dsinti/f` | `dsinti` | `(9n)/2+4` | $\le 27n$ | `/ 2(n+1)` |
-| **Simplified Real** | `ezffti/f/b` | `ezffti` | `3*n` | $\le 25n$ | Exact |
+| **Real FFT** | `drffti/f/b` | `drffti` | `2*n` | $\le 17n$ | `/ n` |
+| **Complex FFT** | `cffti/f/b` | `cffti` | `4*n` | $\le 17n$ | `/ n` |
+| **Quarter Cosine** | `dcosqi/f/b` | `dcosqi` | `3*n` | $\le 18n$ | `/ 4n` |
+| **Quarter Sine** | `dsinqi/f/b` | `dsinqi` | `3*n` | $\le 18n$ | `/ 4n` |
+| **Even Cosine** | `dcosti/f` | `dcosti` | `3*n` | $\le 18n$ | `/ 2(n-1)` |
+| **Odd Sine** | `dsinti/f` | `dsinti` | `(7n)/2+3` | $\le 19n$ | `/ 2(n+1)` |
+| **Simplified Real** | `ezffti/f/b` | `ezffti` | `3*n` | $\le 18n$ | Exact |
 
 ## Usage Examples
 

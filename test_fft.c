@@ -172,13 +172,13 @@ static int check_wsave_bounds(int n) {
   size_t len_cfft = fftpack_cffti_wsave_len(n);
 
   int ok = 1;
-  if (len_cfft == 0 || len_cfft > 24 * sn) ok = 0;
-  if (len_rfft == 0 || len_rfft > 24 * sn) ok = 0;
-  if (len_cosq == 0 || len_cosq > 25 * sn) ok = 0;
-  if (len_sinq == 0 || len_sinq > 25 * sn) ok = 0;
-  if (len_cost == 0 || len_cost > 25 * sn) ok = 0;
-  if (len_ez   == 0 || len_ez   > 25 * sn) ok = 0;
-  if (len_sint == 0 || len_sint > 27 * sn) ok = 0;
+  if (len_cfft == 0 || len_cfft > 17 * sn) ok = 0;
+  if (len_rfft == 0 || len_rfft > 17 * sn) ok = 0;
+  if (len_cosq == 0 || len_cosq > 18 * sn) ok = 0;
+  if (len_sinq == 0 || len_sinq > 18 * sn) ok = 0;
+  if (len_cost == 0 || len_cost > 18 * sn) ok = 0;
+  if (len_ez   == 0 || len_ez   > 18 * sn) ok = 0;
+  if (len_sint == 0 || len_sint > 19 * sn) ok = 0;
 
   if (!ok) {
     fprintf(stderr,

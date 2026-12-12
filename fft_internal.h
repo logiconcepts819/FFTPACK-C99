@@ -178,6 +178,30 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac);
 #    error "BLUESTEIN_MIN_PRIME must be >= 7 (radices 2, 3, 4, 5 are built-in)"
 #  endif
 
+/* Rounds a float count up to a multiple of 8 (32 bytes) for SIMD alignment */
+static inline size_t fftpack_round8(size_t count) {
+  return (count + 7u) & ~(size_t)7u;
+}
+
+/* Advances p by 0..7 floats to a 32-byte boundary (requires +8 float slack) */
+static inline float *fftpack_align32(float *p) {
+  uintptr_t rem = (uintptr_t)p & 31u;
+  size_t pad = (rem == 0u) ? 0u : ((32u - rem) / sizeof(float));
+  return p + pad;
+}
+
+/* Scratch floats for Bluestein (a_buf + inner_ch + 32-byte alignment slack) */
+static inline size_t fftpack_blue_scratch_floats(int m_max) {
+  return (size_t)(4 * m_max) + 8u;
+}
+
+/* Per-prime Bluestein table size (wa_m + half-kernel_fft + half-chirp),
+   rounded up to a multiple of 8 floats (32 bytes) to preserve SIMD alignment */
+static inline size_t fftpack_blue_prime_floats(int ip, int m) {
+  size_t raw = (size_t)(2 * m) + (size_t)(2 * (m / 2 + 1)) + (size_t)(ip + 1);
+  return fftpack_round8(raw);
+}
+
 void fftpack_cfftf_real_prime(int n, float * FFTPACK_RESTRICT r,
                               float * FFTPACK_RESTRICT wsave,
                               const int * FFTPACK_RESTRICT ifac);

@@ -175,10 +175,10 @@ FFTPACK_API void fftpack_dcost(int n, float *x, float *wsave, int *ifac) {
 
 FFTPACK_API size_t fftpack_dsinti_wsave_len(int n) {
   if (n <= 0 || n > FFTPACK_MAX_N - 1) return 0;
-  if (n == 1) return 9;
+  if (n == 1) return 6;
   int np1 = n + 1;
   int ns2 = n / 2;
-  return (size_t)ns2 + fftpack_drffti_wsave_len(np1) + (size_t)(2 * n + 1);
+  return (size_t)ns2 + fftpack_drffti_wsave_len(np1) + (size_t)(n + 1);
 }
 
 FFTPACK_API void fftpack_dsinti(int n, float *wsave, int *ifac) {
@@ -197,37 +197,33 @@ FFTPACK_API void fftpack_dsinti(int n, float *wsave, int *ifac) {
   fftpack_drffti(np1, wsave + ns2, ifac);
 }
 
-static inline void sint1(int n, float *war, const float *was, float *xh,
-                         float *x, float *wsave_rfft, int *ifac) {
+static inline void sint1(int n, float *war, const float *was, float *x,
+                         float *wsave_rfft, int *ifac) {
   int i, k, kc;
   int np1 = n + 1;
   int ns2 = n / 2;
   int modn = n % 2;
 
-  memcpy(xh, war, (size_t)n * sizeof(float));
-
   x[0] = 0.0f;
   for (k = 0; k < ns2; k++) {
     kc = n - k - 1;
-    float t1 = xh[k] - xh[kc];
-    float t2 = was[k] * (xh[k] + xh[kc]);
+    float t1 = war[k] - war[kc];
+    float t2 = was[k] * (war[k] + war[kc]);
     x[k + 1]  = t1 + t2;
     x[kc + 1] = t2 - t1;
   }
   if (modn != 0)
-    x[ns2 + 1] = 4.0f * xh[ns2];
+    x[ns2 + 1] = 4.0f * war[ns2];
 
   fftpack_drfftf(np1, x, wsave_rfft, ifac);
 
-  xh[0] = 0.5f * x[0];
+  war[0] = 0.5f * x[0];
   for (i = 2; i < n; i += 2) {
-    xh[i - 1] = -x[i];
-    xh[i]     = xh[i - 2] + x[i - 1];
+    war[i - 1] = -x[i];
+    war[i]     = war[i - 2] + x[i - 1];
   }
   if (modn == 0)
-    xh[n - 1] = -x[n];
-
-  memcpy(war, xh, (size_t)n * sizeof(float));
+    war[n - 1] = -x[n];
 }
 
 FFTPACK_API void fftpack_dsint(int n, float *x, float *wsave, int *ifac) {
@@ -249,10 +245,9 @@ FFTPACK_API void fftpack_dsint(int n, float *x, float *wsave, int *ifac) {
   int np1 = n + 1;
   int ns2 = n / 2;
   float *wsave_rfft = wsave + ns2;
-  float *xh         = wsave_rfft + fftpack_drffti_wsave_len_ifac(np1, ifac);
-  float *x_scratch  = xh + n;
+  float *x_scratch  = wsave_rfft + fftpack_drffti_wsave_len_ifac(np1, ifac);
 
-  sint1(n, x, wsave, xh, x_scratch, wsave_rfft, ifac);
+  sint1(n, x, wsave, x_scratch, wsave_rfft, ifac);
 }
 
 /* ==========================================================================
