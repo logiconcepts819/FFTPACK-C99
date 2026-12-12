@@ -21,7 +21,8 @@
    in this file are hereby released into the public domain as well. */
 
 #include <math.h>
-#include "fftpack_c99.h"
+#include <string.h>
+#include "fft_internal.h"
 
 /* ==========================================================================
  * Quarter-Wave Sine Transforms (dsinqi / dsinqf / dsinqb)
@@ -31,6 +32,10 @@ FFTPACK_API size_t fftpack_dsinqi_wsave_len(int n) {
   if (n <= 0 || n > FFTPACK_MAX_N) return 0;
   if (n == 1) return 3;
   return (size_t)n + fftpack_drffti_wsave_len(n);
+}
+
+FFTPACK_API void fftpack_dsinqi(int n, float *wsave, int *ifac) {
+  fftpack_dcosqi(n, wsave, ifac);
 }
 
 FFTPACK_API void fftpack_dsinqf(int n, float *x, float *wsave, int *ifac) {
@@ -94,17 +99,16 @@ FFTPACK_API void fftpack_dcosti(int n, float *wsave, int *ifac) {
   if (n <= 3 || n > FFTPACK_MAX_N)
     return;
 
-  static const float pi = 3.14159265358979323846264338327950288f;
-  int k, kc;
+  static const double pi = 3.14159265358979323846264338327950288;
   int nm1 = n - 1;
   int ns2 = n / 2;
-  float dt;
+  double dt = pi / (double)nm1;
 
-  dt = pi / (float)nm1;
-  for (k = 1; k < ns2; k++) {
-    kc = n - k - 1;
-    wsave[k] = 2.0f * sinf((float)k * dt);
-    wsave[kc] = 2.0f * cosf((float)k * dt);
+  for (int k = 1; k < ns2; k++) {
+    int kc = n - k - 1;
+    double arg = (double)k * dt;
+    wsave[k]  = (float)(2.0 * sin(arg));
+    wsave[kc] = (float)(2.0 * cos(arg));
   }
 
   fftpack_drffti(nm1, wsave + n, ifac);
@@ -177,23 +181,17 @@ FFTPACK_API size_t fftpack_dsinti_wsave_len(int n) {
   return (size_t)ns2 + fftpack_drffti_wsave_len(np1) + (size_t)(2 * n + 1);
 }
 
-FFTPACK_API void fftpack_dsinqi(int n, float *wsave, int *ifac) {
-  fftpack_dcosqi(n, wsave, ifac);
-}
-
 FFTPACK_API void fftpack_dsinti(int n, float *wsave, int *ifac) {
   if (n <= 1 || n > FFTPACK_MAX_N - 1)
     return;
 
-  static const float pi = 3.14159265358979323846264338327950288f;
-  int k;
+  static const double pi = 3.14159265358979323846264338327950288;
   int np1 = n + 1;
   int ns2 = n / 2;
-  float dt;
+  double dt = pi / (double)np1;
 
-  dt = pi / (float)np1;
-  for (k = 0; k < ns2; k++) {
-    wsave[k] = 2.0f * sinf((float)(k + 1) * dt);
+  for (int k = 0; k < ns2; k++) {
+    wsave[k] = (float)(2.0 * sin((double)(k + 1) * dt));
   }
 
   fftpack_drffti(np1, wsave + ns2, ifac);
@@ -201,59 +199,57 @@ FFTPACK_API void fftpack_dsinti(int n, float *wsave, int *ifac) {
 
 static inline void sint1(int n, float *war, const float *was, float *xh,
                          float *x, float *wsave_rfft, int *ifac) {
-  static const float sqrt3 = 1.73205080756887729352744634150587237f;
   int i, k, kc;
   int np1 = n + 1;
   int ns2 = n / 2;
   int modn = n % 2;
-  float xhold, t1, t2;
 
-  for (i = 0; i < n; i++) {
-    xh[i] = war[i];
+  memcpy(xh, war, (size_t)n * sizeof(float));
+
+  x[0] = 0.0f;
+  for (k = 0; k < ns2; k++) {
+    kc = n - k - 1;
+    float t1 = xh[k] - xh[kc];
+    float t2 = was[k] * (xh[k] + xh[kc]);
+    x[k + 1]  = t1 + t2;
+    x[kc + 1] = t2 - t1;
   }
+  if (modn != 0)
+    x[ns2 + 1] = 4.0f * xh[ns2];
 
-  if (n < 2) {
-    xh[0] = xh[0] + xh[0];
-  } else if (n == 2) {
-    xhold = sqrt3 * (xh[0] + xh[1]);
-    xh[1] = sqrt3 * (xh[0] - xh[1]);
-    xh[0] = xhold;
-  } else {
-    x[0] = 0.0f;
-    for (k = 0; k < ns2; k++) {
-      kc = n - k - 1;
-      t1 = xh[k] - xh[kc];
-      t2 = was[k] * (xh[k] + xh[kc]);
-      x[k + 1] = t1 + t2;
-      x[kc + 1] = t2 - t1;
-    }
-    if (modn != 0)
-      x[ns2 + 1] = 4.0f * xh[ns2];
+  fftpack_drfftf(np1, x, wsave_rfft, ifac);
 
-    fftpack_drfftf(np1, x, wsave_rfft, ifac);
-
-    xh[0] = 0.5f * x[0];
-    for (i = 2; i < n; i += 2) {
-      xh[i - 1] = -x[i];
-      xh[i] = xh[i - 2] + x[i - 1];
-    }
-    if (modn == 0)
-      xh[n - 1] = -x[n];
+  xh[0] = 0.5f * x[0];
+  for (i = 2; i < n; i += 2) {
+    xh[i - 1] = -x[i];
+    xh[i]     = xh[i - 2] + x[i - 1];
   }
+  if (modn == 0)
+    xh[n - 1] = -x[n];
 
-  for (i = 0; i < n; i++) {
-    war[i] = xh[i];
-  }
+  memcpy(war, xh, (size_t)n * sizeof(float));
 }
 
 FFTPACK_API void fftpack_dsint(int n, float *x, float *wsave, int *ifac) {
   if (n <= 0 || n > FFTPACK_MAX_N - 1)
     return;
 
+  if (n == 1) {
+    x[0] += x[0];
+    return;
+  }
+  if (n == 2) {
+    static const float sqrt3 = 1.73205080756887729352744634150587237f;
+    float xhold = sqrt3 * (x[0] + x[1]);
+    x[1] = sqrt3 * (x[0] - x[1]);
+    x[0] = xhold;
+    return;
+  }
+
   int np1 = n + 1;
   int ns2 = n / 2;
   float *wsave_rfft = wsave + ns2;
-  float *xh         = wsave_rfft + fftpack_drffti_wsave_len(np1);
+  float *xh         = wsave_rfft + fftpack_drffti_wsave_len_ifac(np1, ifac);
   float *x_scratch  = xh + n;
 
   sint1(n, x, wsave, xh, x_scratch, wsave_rfft, ifac);
@@ -295,9 +291,7 @@ FFTPACK_API void fftpack_ezfftf(int n, const float *r, float *azero,
     return;
   }
 
-  for (i = 0; i < n; i++) {
-    wsave[i] = r[i];
-  }
+  memcpy(wsave, r, (size_t)n * sizeof(float));
 
   fftpack_drfftf(n, wsave, wsave + n, ifac);
 

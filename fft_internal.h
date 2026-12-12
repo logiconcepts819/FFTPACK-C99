@@ -61,6 +61,84 @@ static inline void fftpack_factor(int n, int *ifac, const int ntryh[4]) {
   ifac[1] = nf;
 }
 
+/*
+ * Vectorized paired SAXPY helpers shared by general-prime passes
+ * (passg, dradfg, dradbg):
+ *   init:  y1[i] = base[i] + a1 * x1[i];  y2[i] = a2 * x2[i]
+ *   fmadd: y1[i] += a1 * x1[i];           y2[i] += a2 * x2[i]
+ */
+static inline void fftpack_vec_init_pair(
+    float * FFTPACK_RESTRICT y1, float * FFTPACK_RESTRICT y2,
+    const float * FFTPACK_RESTRICT base,
+    const float * FFTPACK_RESTRICT x1, const float * FFTPACK_RESTRICT x2,
+    float a1, float a2, int len) {
+  int i = 0;
+#ifdef FFTPACK_HAS_AVX
+  {
+    v8f va1 = v8f_set1(a1);
+    v8f va2 = v8f_set1(a2);
+    for (; i <= len - 8; i += 8) {
+      v8f_storeu(y1 + i, v8f_fmadd(va1, v8f_loadu(x1 + i),
+                                   v8f_loadu(base + i)));
+      v8f_storeu(y2 + i, v8f_mul(va2, v8f_loadu(x2 + i)));
+    }
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  {
+    v4f va1 = v4f_set1(a1);
+    v4f va2 = v4f_set1(a2);
+    for (; i <= len - 4; i += 4) {
+      v4f_storeu(y1 + i, v4f_fmadd(va1, v4f_loadu(x1 + i),
+                                   v4f_loadu(base + i)));
+      v4f_storeu(y2 + i, v4f_mul(va2, v4f_loadu(x2 + i)));
+    }
+  }
+#endif
+  for (; i < len; i++) {
+    y1[i] = base[i] + a1 * x1[i];
+    y2[i] = a2 * x2[i];
+  }
+}
+
+static inline void fftpack_vec_fmadd_pair(
+    float * FFTPACK_RESTRICT y1, float * FFTPACK_RESTRICT y2,
+    const float * FFTPACK_RESTRICT x1, const float * FFTPACK_RESTRICT x2,
+    float a1, float a2, int len) {
+  int i = 0;
+#ifdef FFTPACK_HAS_AVX
+  {
+    v8f va1 = v8f_set1(a1);
+    v8f va2 = v8f_set1(a2);
+    for (; i <= len - 8; i += 8) {
+      v8f_storeu(y1 + i, v8f_fmadd(va1, v8f_loadu(x1 + i),
+                                   v8f_loadu(y1 + i)));
+      v8f_storeu(y2 + i, v8f_fmadd(va2, v8f_loadu(x2 + i),
+                                   v8f_loadu(y2 + i)));
+    }
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  {
+    v4f va1 = v4f_set1(a1);
+    v4f va2 = v4f_set1(a2);
+    for (; i <= len - 4; i += 4) {
+      v4f_storeu(y1 + i, v4f_fmadd(va1, v4f_loadu(x1 + i),
+                                   v4f_loadu(y1 + i)));
+      v4f_storeu(y2 + i, v4f_fmadd(va2, v4f_loadu(x2 + i),
+                                   v4f_loadu(y2 + i)));
+    }
+  }
+#endif
+  for (; i < len; i++) {
+    y1[i] += a1 * x1[i];
+    y2[i] += a2 * x2[i];
+  }
+}
+
+/* O(nf) workspace length query using an already-initialized drffti ifac */
+size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac);
+
 /* Base ifac block size (2 header entries + up to 18 factors) and m_max slot */
 #define FFTPACK_IFAC_STRIDE      20
 #define FFTPACK_IFAC_MMAX_SLOT   (FFTPACK_IFAC_STRIDE - 1)

@@ -135,19 +135,6 @@ static inline v4f v4f_fnmadd(v4f a, v4f b, v4f c) {
 #endif
 }
 
-/* Fused/combined multiply-sub: a * b - c */
-static inline v4f v4f_fmsub(v4f a, v4f b, v4f c) {
-#if defined(FFTPACK_SIMD_X86)
-#  if defined(FFTPACK_HAS_FMA)
-  return _mm_fmsub_ps(a, b, c);
-#  else
-  return _mm_sub_ps(_mm_mul_ps(a, b), c);
-#  endif
-#else
-  return vsubq_f32(vmulq_f32(a, b), c);
-#endif
-}
-
 /* Negates imaginary lanes of 2 interleaved complex pairs: [r0, -i0, r1, -i1] */
 static inline v4f v4f_conj(v4f a) {
 #if defined(FFTPACK_SIMD_X86)
@@ -231,10 +218,6 @@ static inline v4f v4f_cmul_conj(v4f a, v4f w) {
   float32x2x2_t r = vzip_f32(re, im);
   return vcombine_f32(r.val[0], r.val[1]);
 #endif
-}
-
-static inline v4f v4f_cmul_isign(v4f a, v4f w, float isign) {
-  return (isign < 0.0f) ? v4f_cmul_conj(a, w) : v4f_cmul(a, w);
 }
 
 /* Multiply 2 complex values by -i (isign = -1): [re, im] -> [+im, -re] */
@@ -535,14 +518,6 @@ static inline v8f v8f_fnmadd(v8f a, v8f b, v8f c) {
 #endif
 }
 
-static inline v8f v8f_fmsub(v8f a, v8f b, v8f c) {
-#if defined(FFTPACK_HAS_FMA)
-  return _mm256_fmsub_ps(a, b, c);
-#else
-  return _mm256_sub_ps(_mm256_mul_ps(a, b), c);
-#endif
-}
-
 static inline v8f v8f_conj(v8f a) {
   return _mm256_xor_ps(a,
       _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f));
@@ -692,6 +667,33 @@ static inline void v8f_deinterleave4(const float *p,
   *b = _mm256_shuffle_ps(t01, t23, _MM_SHUFFLE(3, 2, 3, 2));
   *c = _mm256_shuffle_ps(u01, u23, _MM_SHUFFLE(1, 0, 1, 0));
   *d = _mm256_shuffle_ps(u01, u23, _MM_SHUFFLE(3, 2, 3, 2));
+}
+
+/* De-interleaves 4 groups of 2 complex values (16 floats) into 2 vectors */
+static inline void v8f_deinterleave_c2(const float *p, v8f *c0, v8f *c1) {
+  v8f v0 = _mm256_loadu_ps(p);
+  v8f v1 = _mm256_loadu_ps(p + 8);
+  v8f t0 = _mm256_permute2f128_ps(v0, v1, 0x20);
+  v8f t1 = _mm256_permute2f128_ps(v0, v1, 0x31);
+  *c0 = _mm256_shuffle_ps(t0, t1, _MM_SHUFFLE(1, 0, 1, 0));
+  *c1 = _mm256_shuffle_ps(t0, t1, _MM_SHUFFLE(3, 2, 3, 2));
+}
+
+/* De-interleaves 4 groups of 4 complex values (32 floats) into 4 vectors */
+static inline void v8f_deinterleave_c4(const float *p,
+                                       v8f *a0, v8f *a1, v8f *a2, v8f *a3) {
+  v8f v0 = _mm256_loadu_ps(p);
+  v8f v1 = _mm256_loadu_ps(p + 8);
+  v8f v2 = _mm256_loadu_ps(p + 16);
+  v8f v3 = _mm256_loadu_ps(p + 24);
+  v8f p01_lo = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(1, 0, 1, 0));
+  v8f p01_hi = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 2, 3, 2));
+  v8f p23_lo = _mm256_shuffle_ps(v2, v3, _MM_SHUFFLE(1, 0, 1, 0));
+  v8f p23_hi = _mm256_shuffle_ps(v2, v3, _MM_SHUFFLE(3, 2, 3, 2));
+  *a0 = _mm256_permute2f128_ps(p01_lo, p23_lo, 0x20);
+  *a2 = _mm256_permute2f128_ps(p01_lo, p23_lo, 0x31);
+  *a1 = _mm256_permute2f128_ps(p01_hi, p23_hi, 0x20);
+  *a3 = _mm256_permute2f128_ps(p01_hi, p23_hi, 0x31);
 }
 
 #endif /* FFTPACK_HAS_AVX */
