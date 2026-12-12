@@ -75,7 +75,7 @@ families.
 | `fft.c` | Real (`rfft`) and quarter-wave cosine (`cosq`) transforms |
 | `cfft.c` | Complex (`cfft`) transforms and 5-smooth `passg_bluestein` |
 | `trigfft.c` | Quarter-wave sine (`sinq`), `cost`, `sint`, and `ezfft` |
-| `test_fft.c` | 63-length (4-profile) test suite vs. direct $O(N^2)$ DFT/DCT |
+| `test_fft.c` | 63-length (4-profile) test suite vs. double DFT/DCT oracle |
 | `bench_fft.c` | Single forward `rfft` and `cfft` latency microbenchmark |
 | `Makefile` | Builds static/shared libraries, tests, and benchmarks |
 
