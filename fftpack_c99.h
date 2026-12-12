@@ -85,9 +85,9 @@ extern "C" {
 
 /*
  * Workspace Size Queries (in floats) for Exact Buffer Allocation:
- *   - All transforms use the front portion of wsave as per-call scratch
- *     memory during execution, so concurrent threads must use separate
- *     wsave buffers (ifac is read-only after *i() and safe to share).
+ *   - All transforms use portions of wsave as per-call scratch memory during
+ *     execution, so concurrent threads must use separate wsave buffers (ifac
+ *     is read-only after *i() and safe to share).
  *   - When all prime factors of the underlying transform length are below
  *     BLUESTEIN_MIN_PRIME (29 with AVX, 37 with 128-bit SIMD, 47 in scalar
  *     mode), these return the classic FFTPACK sizes.

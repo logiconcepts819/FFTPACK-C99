@@ -185,6 +185,15 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac) {
 #endif
 }
 
+/*
+ * Initializes wsave and ifac for length-n real transforms.
+ * Workspace layouts (front wsave[0..n-1] is ALWAYS pure scratch across all
+ * four modes so dcosqf/dcosqb can safely use xh = wsave_rfft as scratch):
+ *   - CLASSIC:        [ch (n)] [wa (n)]
+ *   - EVEN_BLUESTEIN: [wsave_cfft(n/2)] [wa_half (2 * ((n/2)/2))]
+ *   - ODD_PRIME:      [blue_scratch (4*m + 8)] [wa_m | half_kern | half_chirp]
+ *   - ODD_COMPOSITE:  [ch (n)] [wa (round8(n - p_max))] [blue_scratch] [tables]
+ */
 FFTPACK_API void fftpack_drffti(int n, float *wsave, int *ifac) {
   if (n <= 1 || n > FFTPACK_MAX_N)
     return;
@@ -243,6 +252,14 @@ FFTPACK_API void fftpack_dcosqi(int n, float *wsave, int *ifac) {
   fftpack_drffti(n, wsave + n, ifac);
 }
 
+/*
+ * Forward real mixed-radix passes (dradf2..dradfg):
+ *   - Map C row-major cc[ip][l1][ido] -> ch[l1][ip][ido].
+ *   - Each length-ido sub-block stores folded half-complex bins
+ *     [DC, Re_1, Im_1, ..., (Nyquist if even ido)]; odd-indexed output
+ *     sub-columns store mirror bins in reversed order (ic = ido - i).
+ */
+/* dradf2: cc[2][l1][ido] -> ch[l1][2][ido] */
 static void dradf2(int ido, int l1, const float * FFTPACK_RESTRICT cc,
                    float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa1) {
@@ -348,6 +365,7 @@ static void dradf2(int ido, int l1, const float * FFTPACK_RESTRICT cc,
   }
 }
 
+/* dradf3: cc[3][l1][ido] -> ch[l1][3][ido] */
 static void dradf3(int ido, int l1, const float * FFTPACK_RESTRICT cc,
                    float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa1,
@@ -498,6 +516,7 @@ static void dradf3(int ido, int l1, const float * FFTPACK_RESTRICT cc,
   }
 }
 
+/* dradf4: cc[4][l1][ido] -> ch[l1][4][ido] */
 static void dradf4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
                    float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa1,
@@ -580,7 +599,7 @@ static void dradf4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
       v4f c3_2 = v4f_loadu(p3 + 8), c3_3 = v4f_loadu(p3 + 12);
       v4f_transpose4(&c3_0, &c3_1, &c3_2, &c3_3);
 
-      /* DC (i = 0) */
+      /* DC term (offset 0) */
       v4f d_tr1 = v4f_add(c1_0, c3_0);
       v4f d_tr2 = v4f_add(c0_0, c2_0);
       v4f h0_0  = v4f_add(d_tr1, d_tr2);
@@ -588,7 +607,7 @@ static void dradf4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
       v4f h1_3  = v4f_sub(c0_0, c2_0);
       v4f h2_0  = v4f_sub(c3_0, c1_0);
 
-      /* Interior (i = 2) */
+      /* Interior complex pair (offsets 1, 2) */
       v4f cr2 = v4f_fmadd(w1i, c1_2, v4f_mul(w1r, c1_1));
       v4f ci2 = v4f_fnmadd(w1i, c1_1, v4f_mul(w1r, c1_2));
       v4f cr3 = v4f_fmadd(w2i, c2_2, v4f_mul(w2r, c2_1));
@@ -606,7 +625,7 @@ static void dradf4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
       v4f h2_1 = v4f_add(ti4, tr3), h2_2 = v4f_add(tr4, ti3);
       v4f h1_1 = v4f_sub(tr3, ti4), h1_2 = v4f_sub(tr4, ti3);
 
-      /* Nyquist (i = 3) */
+      /* Nyquist term (offset 3) */
       v4f n_ti1 = v4f_neg(v4f_mul(vhsqt2, v4f_add(c1_3, c3_3)));
       v4f n_tr1 = v4f_mul(vhsqt2, v4f_sub(c1_3, c3_3));
       v4f h0_3  = v4f_add(n_tr1, c0_3);
@@ -821,6 +840,7 @@ static void dradf4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
   }
 }
 
+/* dradf5: cc[5][l1][ido] -> ch[l1][5][ido] */
 static void dradf5(int ido, int l1, const float * FFTPACK_RESTRICT cc,
                    float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa1,
@@ -1076,6 +1096,8 @@ static void dradf5(int ido, int l1, const float * FFTPACK_RESTRICT cc,
   }
 }
 
+/* dradfg: ch[ip][l1][1] -> cc[l1][ip][1] (ido == 1), or
+   cc[ip][l1][ido] -> cc[l1][ip][ido] using ch as scratch (ido > 1) */
 static void dradfg(int ido, int ip, int l1, int idl1,
                    float * FFTPACK_RESTRICT cc, float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa) {
@@ -1589,7 +1611,8 @@ static void dradfg_bluestein(int ido, int ip, int l1,
   if (ido == 1)
     return;
 
-  /* 2. Complex interior pairs i = 2, 4, ..., ido - 1 (odd ido) */
+  /* 2. Complex interior pairs i = 2, 4, ..., ido - 1 (offsets [i - 1, i];
+     ido is always odd here since n is odd, so there is no Nyquist bin) */
   for (k = 0; k < l1; k++) {
     const float *ik_in = in + k * ido;
     float *ok = out + k * t10;
@@ -1731,6 +1754,8 @@ static inline void drftf1(int n, float * FFTPACK_RESTRICT c,
 }
 
 #ifndef FFTPACK_NO_BLUESTEIN
+/* In-place even-n Bluestein RFFT (n = 2*k): runs length-k complex FFT on r
+   using wsave[0..cfft_len-1], then unpacks real bins with wa_half. */
 static void drfftf_even_bluestein(int n, float *r, float *wsave, int *ifac) {
   int k = n / 2;
   int half_k = k / 2;
@@ -1902,6 +1927,11 @@ FFTPACK_API void fftpack_dcosqf(int n, float *x, float *wsave, int *ifac) {
   }
 }
 
+/*
+ * Backward real mixed-radix passes (dradb2..dradbg):
+ *   - Map C row-major cc[l1][ip][ido] -> ch[ip][l1][ido] (inverse of dradf*).
+ */
+/* dradb2: cc[l1][2][ido] -> ch[2][l1][ido] */
 static void dradb2(int ido, int l1, const float * FFTPACK_RESTRICT cc,
                    float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa1) {
@@ -2013,6 +2043,7 @@ static void dradb2(int ido, int l1, const float * FFTPACK_RESTRICT cc,
   }
 }
 
+/* dradb3: cc[l1][3][ido] -> ch[3][l1][ido] */
 static void dradb3(int ido, int l1, const float * FFTPACK_RESTRICT cc,
                    float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa1,
@@ -2192,6 +2223,7 @@ static void dradb3(int ido, int l1, const float * FFTPACK_RESTRICT cc,
   }
 }
 
+/* dradb4: cc[l1][4][ido] -> ch[4][l1][ido] */
 static void dradb4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
                    float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa1,
@@ -2275,7 +2307,7 @@ static void dradb4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
       v4f c3_2 = v4f_loadu(cp + 44), c3_3 = v4f_loadu(cp + 60);
       v4f_transpose4(&c3_0, &c3_1, &c3_2, &c3_3);
 
-      /* DC (i = 0) */
+      /* DC term (offset 0) */
       v4f d_tr1 = v4f_sub(c0_0, c3_3), d_tr2 = v4f_add(c0_0, c3_3);
       v4f d_tr3 = v4f_add(c1_3, c1_3), d_tr4 = v4f_add(c2_0, c2_0);
       v4f h0_0  = v4f_add(d_tr2, d_tr3);
@@ -2283,7 +2315,7 @@ static void dradb4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
       v4f h2_0  = v4f_sub(d_tr2, d_tr3);
       v4f h3_0  = v4f_add(d_tr1, d_tr4);
 
-      /* Interior (i = 2) */
+      /* Interior complex pair (offsets 1, 2) */
       v4f ti1 = v4f_add(c0_2, c3_2), ti2 = v4f_sub(c0_2, c3_2);
       v4f ti3 = v4f_sub(c2_2, c1_2), tr4 = v4f_add(c2_2, c1_2);
       v4f tr1 = v4f_sub(c0_1, c3_1), tr2 = v4f_add(c0_1, c3_1);
@@ -2301,7 +2333,7 @@ static void dradb4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
       v4f h3_1 = v4f_fnmadd(w3i, ci4, v4f_mul(w3r, cr4));
       v4f h3_2 = v4f_fmadd(w3i, cr4, v4f_mul(w3r, ci4));
 
-      /* Nyquist (i = 3) */
+      /* Nyquist term (offset 3) */
       v4f n_ti1 = v4f_add(c1_0, c3_0), n_ti2 = v4f_sub(c3_0, c1_0);
       v4f n_tr1 = v4f_sub(c0_3, c2_3), n_tr2 = v4f_add(c0_3, c2_3);
       v4f h0_3  = v4f_add(n_tr2, n_tr2);
@@ -2524,6 +2556,7 @@ static void dradb4(int ido, int l1, const float * FFTPACK_RESTRICT cc,
   }
 }
 
+/* dradb5: cc[l1][5][ido] -> ch[5][l1][ido] */
 static void dradb5(int ido, int l1, const float * FFTPACK_RESTRICT cc,
                    float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa1,
@@ -2789,6 +2822,8 @@ static void dradb5(int ido, int l1, const float * FFTPACK_RESTRICT cc,
   }
 }
 
+/* dradbg: cc[l1][ip][ido] -> ch[ip][l1][1] (ido == 1), or
+   cc[l1][ip][ido] -> cc[ip][l1][ido] using ch as scratch (ido > 1) */
 static void dradbg(int ido, int ip, int l1, int idl1,
                    float * FFTPACK_RESTRICT cc, float * FFTPACK_RESTRICT ch,
                    const float * FFTPACK_RESTRICT wa) {
@@ -3165,8 +3200,9 @@ static void dradbg(int ido, int ip, int l1, int idl1,
 
 #ifndef FFTPACK_NO_BLUESTEIN
 /* Native Hermitian-aware backward Bluestein stage for odd prime ip inside
-   drftb1: pairs 2 real DC columns per complex Bluestein FFT and transforms
-   only the (ido - 1)/2 non-conjugate interior complex pairs. */
+   drftb1: pairs 2 Hermitian half-complex spectra into 1 inverse complex
+   Bluestein FFT (yielding 2 real DC columns) and transforms only the
+   (ido - 1)/2 non-conjugate interior complex pairs. */
 static void dradbg_bluestein(int ido, int ip, int l1,
                              const float * FFTPACK_RESTRICT in,
                              float * FFTPACK_RESTRICT out,
@@ -3260,7 +3296,8 @@ static void dradbg_bluestein(int ido, int ip, int l1,
   if (ido == 1)
     return;
 
-  /* 2. Complex interior pairs i = 2, 4, ..., ido - 1 (odd ido) */
+  /* 2. Complex interior pairs i = 2, 4, ..., ido - 1 (offsets [i - 1, i];
+     ido is always odd here since n is odd, so there is no Nyquist bin) */
   for (k = 0; k < l1; k++) {
     const float *ik_in = in + k * t10;
     float *ok = out + k * ido;

@@ -230,7 +230,8 @@ static inline v4f v4f_cmul_conj(v4f a, v4f w) {
 #endif
 }
 
-/* Multiply 2 complex values by -i (isign = -1): [re, im] -> [+im, -re] */
+/* Multiply 2 complex values by (isign * i) for isign = -1 (-i):
+   [re, im] -> [+im, -re] */
 static inline v4f v4f_mul_neg_i_neg(v4f d) {
 #if defined(FFTPACK_SIMD_X86)
   v4f sw = _mm_shuffle_ps(d, d, _MM_SHUFFLE(2, 3, 0, 1));
@@ -243,7 +244,8 @@ static inline v4f v4f_mul_neg_i_neg(v4f d) {
 #endif
 }
 
-/* Multiply 2 complex values by +i (isign = +1): [re, im] -> [-im, +re] */
+/* Multiply 2 complex values by (isign * i) for isign = +1 (+i):
+   [re, im] -> [-im, +re] */
 static inline v4f v4f_mul_neg_i_pos(v4f d) {
 #if defined(FFTPACK_SIMD_X86)
   v4f sw = _mm_shuffle_ps(d, d, _MM_SHUFFLE(2, 3, 0, 1));
@@ -566,14 +568,16 @@ static inline v8f v8f_cmul_conj(v8f a, v8f w) {
 #endif
 }
 
-/* Multiplies 4 complex numbers by -i (isign = -1): [+d_im, -d_re] */
+/* Multiply 4 complex values by (isign * i) for isign = -1 (-i):
+   [re, im] -> [+im, -re] */
 static inline v8f v8f_mul_neg_i_neg(v8f d) {
   v8f sw = _mm256_permute_ps(d, _MM_SHUFFLE(2, 3, 0, 1));
   return _mm256_xor_ps(sw,
       _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f));
 }
 
-/* Multiplies 4 complex numbers by +i (isign = +1): [-d_im, +d_re] */
+/* Multiply 4 complex values by (isign * i) for isign = +1 (+i):
+   [re, im] -> [-im, +re] */
 static inline v8f v8f_mul_neg_i_pos(v8f d) {
   v8f sw = _mm256_permute_ps(d, _MM_SHUFFLE(2, 3, 0, 1));
   return _mm256_xor_ps(sw,

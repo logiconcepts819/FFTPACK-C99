@@ -197,6 +197,9 @@ FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac) {
  * Direction-specialized Stockham complex radix-2, 3, 4, 5 passes.
  * Specializing on compile-time ISIGN (-1.0f / +1.0f) eliminates runtime
  * branch/sign-mask overhead inside inner SIMD loops.
+ * Note: parameter `ido` in pass2..pass5, passg, and passg_bluestein is
+ * `idot = 2 * (n / l2)` floats (interleaved [re, im] pairs, so ido == 2 is
+ * the 1-complex-element base case).
  * ========================================================================== */
 
 #ifdef FFTPACK_HAS_AVX
@@ -257,7 +260,7 @@ FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac) {
 #  define CFFT_SIMD_PASS2_GEN(CMUL, CMUL8)
 #endif
 
-/* CC(ido, 2, l1), CH(ido, l1, 2) */
+/* C row-major cc[l1][2][ido] -> ch[2][l1][ido] (ido = 2 * (n / l2) floats) */
 #define DEFINE_PASS2(NAME, ISIGN, CMUL, CMUL8) \
 static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
                  float * FFTPACK_RESTRICT ch, \
@@ -368,7 +371,7 @@ DEFINE_PASS2(pass2_bwd, +1.0f, v4f_cmul,      v8f_cmul)
 #  define CFFT_SIMD_PASS3_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8)
 #endif
 
-/* CC(ido, 3, l1), CH(ido, l1, 3) */
+/* C row-major cc[l1][3][ido] -> ch[3][l1][ido] (ido = 2 * (n / l2) floats) */
 #define DEFINE_PASS3(NAME, ISIGN, CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
 static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
                  float * FFTPACK_RESTRICT ch, \
@@ -537,7 +540,7 @@ DEFINE_PASS3(pass3_bwd, +1.0f, v4f_cmul,      v4f_mul_neg_i_pos,
 #  define CFFT_SIMD_PASS4_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8)
 #endif
 
-/* CC(ido, 4, l1), CH(ido, l1, 4) */
+/* C row-major cc[l1][4][ido] -> ch[4][l1][ido] (ido = 2 * (n / l2) floats) */
 #define DEFINE_PASS4(NAME, ISIGN, CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
 static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
                  float * FFTPACK_RESTRICT ch, \
@@ -723,7 +726,7 @@ DEFINE_PASS4(pass4_bwd, +1.0f, v4f_cmul,      v4f_mul_neg_i_pos,
 #  define CFFT_SIMD_PASS5_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8)
 #endif
 
-/* CC(ido, 5, l1), CH(ido, l1, 5) */
+/* C row-major cc[l1][5][ido] -> ch[5][l1][ido] (ido = 2 * (n / l2) floats) */
 #define DEFINE_PASS5(NAME, ISIGN, CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
 static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
                  float * FFTPACK_RESTRICT ch, \
@@ -865,7 +868,8 @@ DEFINE_PASS5(pass5_bwd, +1.0f, v4f_cmul,      v4f_mul_neg_i_pos,
 #undef CFFT_SIMD_PASS5_GEN
 #undef DEFINE_PASS5
 
-/* CC(ido, ip, l1), CH(ido, l1, ip) */
+/* C row-major cc[l1][ip][ido] -> ch[ip][l1][ido] (ido == 2) or cc[ip][l1][ido]
+   (ido > 2), where ido = 2 * (n / l2) floats */
 static void passg(int * FFTPACK_RESTRICT nac, int ido, int ip, int l1,
                   int idl1, float * FFTPACK_RESTRICT cc,
                   float * FFTPACK_RESTRICT ch,
@@ -1173,7 +1177,8 @@ static inline void bluestein_cmul_conj_vec(float *dst, const float *a,
   }
 }
 
-/* Multiply a_buf[0..2*m-1] by even-symmetric half kernel_fft[0..m/2] */
+/* Multiply m complex pairs in a_buf[0..2*m-1] by even-symmetric half
+   kernel_fft (m/2 + 1 complex pairs in kernel_fft[0..2*(m/2)+1]) */
 static inline void bluestein_cmul_kernel_vec(float *a_buf,
                                              const float *kernel_fft, int m) {
   int half = m / 2;
@@ -1201,7 +1206,8 @@ static inline void bluestein_cmul_kernel_vec(float *a_buf,
   }
 }
 
-/* Multiply a_buf[0..2*m-1] by conj of even-symmetric half kernel_fft */
+/* Multiply m complex pairs in a_buf[0..2*m-1] by conjugate of even-symmetric
+   half kernel_fft (m/2 + 1 complex pairs) */
 static inline void bluestein_cmul_kernel_conj_vec(float *a_buf,
                                                   const float *kernel_fft,
                                                   int m) {
@@ -1240,7 +1246,8 @@ static inline void bluestein_cmul_kernel_isign(float *a_buf,
   }
 }
 
-/* Multiply a[0..2*ip-1] by anti-symmetric half chirp[0..(ip-1)/2] */
+/* Multiply ip complex pairs in a[0..2*ip-1] by anti-symmetric half chirp
+   ((ip + 1)/2 complex pairs in chirp[0..ip]) */
 static inline void bluestein_cmul_chirp_vec(float *dst, const float *a,
                                             const float *chirp, int ip) {
   int half = (ip - 1) / 2;
@@ -1268,7 +1275,8 @@ static inline void bluestein_cmul_chirp_vec(float *dst, const float *a,
   }
 }
 
-/* Multiply a[0..2*ip-1] by conj of anti-symmetric half chirp */
+/* Multiply ip complex pairs in a[0..2*ip-1] by conjugate of anti-symmetric
+   half chirp ((ip + 1)/2 complex pairs in chirp[0..ip]) */
 static inline void bluestein_cmul_chirp_conj_vec(float *dst, const float *a,
                                                  const float *chirp, int ip) {
   int half = (ip - 1) / 2;
@@ -1306,7 +1314,8 @@ static inline void bluestein_cmul_chirp_isign(float *dst, const float *a,
   }
 }
 
-/* In-place length-ip complex Bluestein DFT on aligned a_buf[0..2*m-1] */
+/* In-place length-ip complex Bluestein DFT on 32B-aligned a_buf[0..2*ip-1],
+   using a_buf[2*ip..2*m-1] and inner_ch[0..2*m-1] as convolution scratch */
 void fftpack_blue_exec_inplace(int ip, float *a_buf, float *inner_ch,
                                const float *chirp, const float *kernel_fft,
                                float *wa_m, const int *ifac_m, float isign) {
@@ -1418,7 +1427,8 @@ static inline void blue_prime_ctx_init(blue_prime_ctx_t *ctx, float *wsave,
   ctx->chirp      = ctx->kernel_fft + 2 * (ctx->m / 2 + 1);
 }
 
-/* Direct in-place Bluestein complex FFT for pure prime n >= BLUESTEIN_MIN */
+/* Direct in-place Bluestein complex FFT for pure prime
+   n >= BLUESTEIN_MIN_PRIME */
 static void cfftf_bluestein_prime(int n, float *c, float *wsave,
                                   const int *ifac, float isign) {
   blue_prime_ctx_t ctx;
@@ -1766,9 +1776,10 @@ static inline void bluestein_real_post_chirp(
 }
 
 /*
- * In-place Bluestein helpers for odd prime n >= BLUESTEIN_MIN_PRIME
- * (ifac[1] == 1):  Eliminates the 2*n complex staging buffer in rfft by
- * reading/writing r[0..n-1] directly and using wsave[0..4*m-1] as scratch.
+ * In-place Bluestein RFFT for odd prime n >= BLUESTEIN_MIN_PRIME
+ * (ifac[1] == 1): reads/writes real or half-complex r[0..n-1] directly,
+ * using the 32-byte-aligned blue_scratch region (4*m + 8 floats) at the
+ * front of wsave.
  */
 void fftpack_cfftf_real_prime(int n, float * FFTPACK_RESTRICT r,
                               float * FFTPACK_RESTRICT wsave,

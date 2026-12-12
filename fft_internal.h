@@ -145,7 +145,8 @@ static inline void fftpack_vec_fmadd_pair(
 /* O(nf) workspace length query using an already-initialized drffti ifac */
 size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac);
 
-/* Base ifac block size (2 header entries + up to 18 factors) and m_max slot */
+/* Base ifac block size: 2 header entries + up to 17 factors + m_max at slot 19
+   in primary ifac (or 2 header + up to 18 factors in 5-smooth ifac_m) */
 #define FFTPACK_IFAC_STRIDE      20
 #define FFTPACK_IFAC_MMAX_SLOT   (FFTPACK_IFAC_STRIDE - 1)
 #define FFTPACK_IFAC_SUB(ifac, idx) ((ifac) + FFTPACK_IFAC_STRIDE * (idx))
@@ -199,7 +200,8 @@ static inline int fftpack_next_smooth5(int target) {
   return best;
 }
 
-/* Largest prime factor >= BLUESTEIN_MIN_PRIME in sorted ifac, or 0 if none */
+/* Largest prime factor >= BLUESTEIN_MIN_PRIME in ifac (primes >= 7 sit in
+   ascending order at the end of ifac, so ifac[nf + 1] is largest), or 0 */
 static inline int fftpack_bluestein_max_prime(const int *ifac) {
   int nf = ifac[1];
   if (nf <= 0)
