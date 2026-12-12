@@ -90,26 +90,37 @@ static void bench_length(int n, const char *desc, int iters) {
 
 int main(void) {
   struct { int n; const char *desc; int iters; } cases[] = {
-    {    31, "(prime 31 / passg)"     , 50000 },
-    {    43, "(prime 43 / passg)"     , 40000 },
-    {    47, "(prime 47 / crossover)" , 40000 },
-    {    53, "(prime 53)"             , 30000 },
-    {    61, "(prime 61)"             , 30000 },
-    {    84, "(4*3*7 smooth mix)"     , 30000 },
-    {   127, "(prime 127)"            , 15000 },
-    {   219, "(3*73 odd comp / passg)", 15000 },
-    {   237, "(3*79 odd comp / cross)", 15000 },
-    {   249, "(3*83 odd comp)"        , 15000 },
-    {   257, "(prime 257)"            ,  8000 },
-    {   267, "(3*89 odd comp)"        , 15000 },
-    {   509, "(prime 509)"            ,  3000 },
-    {  1009, "(prime 1009)"           ,  1000 },
-    {  3149, "(47*67 diff-M blue)"    ,  1000 },
-    {  4099, "(prime 4099)"           ,   200 },
-    {  8198, "(2*4099 even blue)"     ,   200 },
-    { 16411, "(prime 16411)"          ,    40 },
-    { 65536, "(pow2 2^16 reference)"  ,   500 },
-    { 65537, "(prime 65537)"          ,    10 }
+    /* Prime crossover sweep (passg vs. Bluestein) */
+    {    29, "prime 29 (avx cross)",    50000 },
+    {    31, "prime 31 (avx blue)",     50000 },
+    {    37, "prime 37 (simd cross)",   45000 },
+    {    41, "prime 41 (simd blue)",    40000 },
+    {    43, "prime 43 (simd blue)",    40000 },
+    {    47, "prime 47 (scalar cross)", 40000 },
+    {    53, "prime 53 (bluestein)",    30000 },
+    {    61, "prime 61 (bluestein)",    30000 },
+    {    84, "4*3*7 smooth mix",        30000 },
+    {   127, "prime 127",               15000 },
+    /* Odd-composite crossover sweep (3 * p: dradfg vs. Bluestein) */
+    {   141, "3*47 (avx cross)",        20000 },
+    {   159, "3*53 odd comp",           20000 },
+    {   177, "3*59 (simd cross)",       18000 },
+    {   183, "3*61 odd comp",           18000 },
+    {   201, "3*67 odd comp",           15000 },
+    {   213, "3*71 odd comp",           15000 },
+    {   219, "3*73 odd comp",           15000 },
+    {   237, "3*79 (scalar cross)",     15000 },
+    {   249, "3*83 odd comp",           15000 },
+    {   257, "prime 257",                8000 },
+    {   267, "3*89 odd comp",           15000 },
+    {   509, "prime 509",                3000 },
+    {  1009, "prime 1009",               1000 },
+    {  3149, "47*67 diff-M blue",        1000 },
+    {  4099, "prime 4099",                200 },
+    {  8198, "2*4099 even blue",          200 },
+    { 16411, "prime 16411",                40 },
+    { 65536, "pow2 2^16 reference",       500 },
+    { 65537, "prime 65537",                10 }
   };
 
   int num_cases = (int)(sizeof(cases) / sizeof(cases[0]));

@@ -8,8 +8,9 @@
   function: Public interface for standalone C99 FFTPACK routines
   notes: Based on Paul N. Swarztrauber's public-domain NCAR FFTPACK
          and Christopher "Monty" Montgomery's 1996 OggSquish C port,
-         extended with O(n log n) 5-smooth Bluestein dispatch for prime
-         factors >= 47
+         extended with O(n log n) 5-smooth Bluestein dispatch for large
+         prime factors (>= 29 with AVX, >= 37 with 128-bit SIMD, >= 47 in
+         scalar mode)
 
  ****************************************************************************/
 
@@ -69,26 +70,28 @@ extern "C" {
 /*
  * Required length of the integer prime-factorization buffer (ifac):
  *   20 entries for the primary factorization of n (2 header entries + up to
- *   18 prime/radix factors, plus cached m_max at index 19) + up to 4 * 20 = 80
+ *   18 prime/radix factors, plus cached m_max at index 19) + up to 6 * 20 = 120
  *   entries caching the 5-smooth convolution factorizations ifac_m for each
- *   distinct Bluestein prime factor p >= 47 dividing n (at most 4 distinct
- *   primes >= 47 can divide n <= FFTPACK_MAX_N, since 47*53*59*61*67 >
- *   213,778,462).
+ *   distinct Bluestein prime factor dividing n. At most 5 distinct primes
+ *   >= 29 (and at most 6 distinct primes >= 7, since 7*11*13*17*19*23*29 >
+ *   213,778,462) can divide n <= FFTPACK_MAX_N, so 140 covers all default
+ *   AVX/SIMD/scalar thresholds and any custom -DBLUESTEIN_MIN_PRIME >= 7
+ *   override.
  */
-#define FFTPACK_IFAC_LEN 100
+#define FFTPACK_IFAC_LEN 140
 
 /*
  * Workspace Size Queries (in floats) for Exact Buffer Allocation:
  *   - All transforms use the front portion of wsave as per-call scratch
  *     memory during execution, so concurrent threads must use separate
  *     wsave buffers (ifac is read-only after *i() and safe to share).
- *   - When all prime factors of the underlying transform length are <= 43
- *     (or <= 73 for odd composite real transforms), these return the classic
- *     FFTPACK sizes.
- *   - When Bluestein dispatch is active (prime factors >= 47 for cfft, odd
- *     prime rfft, and even rfft; prime factors >= 79 for odd composite rfft),
- *     these include the precomputed chirp/kernel tables plus Bluestein
- *     scratch space.
+ *   - When all prime factors of the underlying transform length are below
+ *     BLUESTEIN_MIN_PRIME (29 with AVX, 37 with 128-bit SIMD, 47 in scalar
+ *     mode) — or below RFFT_COMPOSITE_MIN_PRIME (47 with AVX, 59 with
+ *     128-bit SIMD, 79 in scalar mode) for odd composite real transforms —
+ *     these return the classic FFTPACK sizes.
+ *   - When Bluestein dispatch is active, these include the precomputed
+ *     chirp/kernel tables plus Bluestein scratch space.
  */
 FFTPACK_API size_t fftpack_drffti_wsave_len(int n);
 FFTPACK_API size_t fftpack_dcosqi_wsave_len(int n);
@@ -105,17 +108,16 @@ FFTPACK_API size_t fftpack_ezffti_wsave_len(int n);
  *
  *   Real FFT (fftpack_drffti / fftpack_drfftf / fftpack_drfftb):
  *     - wsave: float[fftpack_drffti_wsave_len(n)]
- *              (equals float[2 * n] when all prime factors of n are <= 43,
- *               or <= 73 for odd composite n; at most float[24 * n] when
- *               Bluestein dispatch is active)
- *     - ifac:  int[FFTPACK_IFAC_LEN]  (supports n up to FFTPACK_IFAC_LEN via
+ *              (equals float[2 * n] when Bluestein dispatch is inactive;
+ *               at most float[24 * n] when Bluestein dispatch is active)
+ *     - ifac:  int[FFTPACK_IFAC_LEN]  (supports n up to FFTPACK_MAX_N via
  *                                      prime factorization)
  *
  *   Quarter-Wave Cosine Transform (fftpack_dcosqi / fftpack_dcosqf /
  *                                  fftpack_dcosqb):
  *     - wsave: float[fftpack_dcosqi_wsave_len(n)]
- *              (equals float[3 * n] when all prime factors of n are <= 43;
- *               at most float[25 * n] when prime factors >= 47 are present)
+ *              (equals float[3 * n] when Bluestein dispatch is inactive;
+ *               at most float[25 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  */
 
@@ -134,8 +136,8 @@ FFTPACK_API void fftpack_dcosqb(int n, float *x, float *wsave, int *ifac);
  *   Complex FFT (fftpack_cffti / fftpack_cfftf / fftpack_cfftb):
  *     - c:     float[2 * n] (interleaved real/imaginary pairs)
  *     - wsave: float[fftpack_cffti_wsave_len(n)]
- *              (equals float[4 * n] when all prime factors of n are <= 43;
- *               at most float[24 * n] when prime factors >= 47 are present)
+ *              (equals float[4 * n] when Bluestein dispatch is inactive;
+ *               at most float[24 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  */
 FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac);
@@ -147,28 +149,27 @@ FFTPACK_API void fftpack_cfftb(int n, float *c, float *wsave, int *ifac);
  *
  *   Quarter-Wave Sine (fftpack_dsinqi / fftpack_dsinqf / fftpack_dsinqb):
  *     - wsave: float[fftpack_dsinqi_wsave_len(n)]
- *              (equals float[3 * n] when all prime factors of n are <= 43;
- *               at most float[25 * n] when prime factors >= 47 are present)
+ *              (equals float[3 * n] when Bluestein dispatch is inactive;
+ *               at most float[25 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  *
  *   Even Discrete Cosine (fftpack_dcosti / fftpack_dcost):
  *     - wsave: float[fftpack_dcosti_wsave_len(n)]
- *              (equals float[3 * n] when all prime factors of n - 1 are <= 43;
- *               at most float[25 * n] when prime factors >= 47 are present)
+ *              (equals float[3 * n] when Bluestein dispatch is inactive for
+ *               n - 1; at most float[25 * n] when active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  *
  *   Odd Discrete Sine (fftpack_dsinti / fftpack_dsint):
  *     - wsave: float[fftpack_dsinti_wsave_len(n)]
- *              (equals float[(9 * n) / 2 + 4] when all prime factors of n + 1
- *               are <= 43; at most float[27 * n] when prime factors >= 47 are
- *               present)
+ *              (equals float[(9 * n) / 2 + 4] when Bluestein dispatch is
+ *               inactive for n + 1; at most float[27 * n] when active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  *
  *   Simplified Real FFT (fftpack_ezffti / fftpack_ezfftf / fftpack_ezfftb):
  *     - a, b:  float[n / 2 + 1]
  *     - wsave: float[fftpack_ezffti_wsave_len(n)]
- *              (equals float[3 * n] when all prime factors of n are <= 43;
- *               at most float[25 * n] when prime factors >= 47 are present)
+ *              (equals float[3 * n] when Bluestein dispatch is inactive;
+ *               at most float[25 * n] when Bluestein dispatch is active)
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  */
 

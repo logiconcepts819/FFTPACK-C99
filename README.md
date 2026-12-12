@@ -18,17 +18,49 @@ families.
   quarter-wave cosine (`cosq`), and quarter-wave sine (`sinq`) transforms.
 * **$O(n \log n)$ worst-case complexity for arbitrary lengths:** Specialized
   mixed-radix butterflies for radices `2`, `3`, `4`, and `5` (`dradf2`–`dradf5`,
-  `dradb2`–`dradb5`, `pass2`–`pass5`), general prime-factor passes for primes
-  `7`–`43` (`dradfg`, `dradbg`, `passg`), and automatic 5-smooth
+  `dradb2`–`dradb5`, `pass2`–`pass5`), general prime-factor passes for small
+  primes (`dradfg`, `dradbg`, `passg`), and automatic 5-smooth
   ($2^a \cdot 3^b \cdot 5^c$) Bluestein chirp-z convolution for prime factors
-  $\ge 47$ (including shifted sub-transform lengths $n - 1$ in `cost` and
-  $n + 1$ in `sint`).
+  $\ge 29$ with AVX, $\ge 37$ with 128-bit SIMD, or $\ge 47$ in scalar mode
+  (including shifted sub-transform lengths $n - 1$ in `cost` and $n + 1$ in
+  `sint`).
 * **Thread-safe & portable:** No mutable `static` locals, zero `goto`
   statements, strict `-Wall -Wextra -pedantic` C99 compliance, and
   cross-platform shared library export macros (`FFTPACK_API`). Note that all
   transforms use the front portion of `wsave` as per-call scratch space, so each
   concurrent thread must use its own `wsave` buffer (while `ifac` is read-only
   after `*i()`).
+* **128-bit & 256-bit SIMD acceleration (`fft_simd.h`):** Vectorized x86/x86-64
+  SSE2/SSE3, AVX/AVX2+FMA, and ARMv7/AArch64 NEON kernels across all radix-2,
+  -3, -4, and -5 passes, general prime passes, and Bluestein chirp/convolution
+  loops, with automatic scalar C99 fallback (`-DFFTPACK_NO_SIMD`).
+
+## Performance & Algorithm Architecture
+
+- **Pure Prime Lengths (`n = p`)**: Uses classic $O(p^2)$ `passg` / `dradfg`
+  for small primes (`p < BLUESTEIN_MIN_PRIME`) and switches to Bluestein's
+  algorithm with 5-smooth zero-padded convolution ($M \ge 2p - 1$, factoring
+  into $\lbrace 2, 3, 4, 5 \rbrace$) for larger primes. By default,
+  `BLUESTEIN_MIN_PRIME` is `29` with 256-bit AVX, `37` with 128-bit SIMD, and
+  `47` in scalar mode (overridable via `-DBLUESTEIN_MIN_PRIME=...`).
+- **Odd Composite Lengths with Large Prime Factors (`n = r * p`)**:
+  - For complex transforms (`cfft`), `cffti` emits Bluestein steps for any
+    prime factor `p >= BLUESTEIN_MIN_PRIME` while keeping Stockham
+    radix-`2, 3, 4, 5` passes for small factors.
+  - For real transforms (`rfft`, `cosq`, `sinq`, `cost`, `sint`), classic
+    `dradfg` is faster for `p < RFFT_COMPOSITE_MIN_PRIME` (`47` with 256-bit
+    AVX, `59` with 128-bit SIMD, `79` in scalar mode; overridable via
+    `-DRFFT_COMPOSITE_MIN_PRIME=...`), while larger odd composites run
+    Bluestein's algorithm directly.
+- **128-Bit & 256-Bit SIMD Acceleration (`fft_simd.h`)**: Vectorizes 4
+  single-precision lanes (x86/x86-64 SSE2/SSE3, ARMv7/AArch64 NEON) or 8
+  single-precision lanes (x86/x86-64 AVX / AVX2 + FMA) across Stockham
+  `pass2`–`pass5` (`cfft.c`), real radix passes `dradf2`–`dradf5` /
+  `dradb2`–`dradb5` (`fft.c`), general prime passes (`passg`, `dradfg`,
+  `dradbg`), and Bluestein chirp/convolution/pack-unpack loops. The default
+  x86-64 build targets portable `-msse3`; enable 256-bit SIMD with
+  `make SIMD_CFLAGS="-mavx2 -mfma"` (or `-mavx` without FMA, or `/arch:AVX2`
+  on MSVC), or define `-DFFTPACK_NO_SIMD` to force pure scalar C99.
 
 ## Project Layout
 
@@ -36,70 +68,48 @@ families.
 | :--- | :--- |
 | `fftpack_c99.h` | Public API, `*_wsave_len(n)` queries, and `FFTPACK_API` |
 | `fft_internal.h` | Internal macros (`BLUESTEIN_MIN_PRIME`) & private helpers |
+| `fft_simd.h` | 128-bit SSE2/SSE3, 256-bit AVX/AVX2+FMA & NEON SIMD helpers |
 | `fft.c` | Real (`rfft`) and quarter-wave cosine (`cosq`) transforms |
 | `cfft.c` | Complex (`cfft`) transforms and 5-smooth `passg_bluestein` |
 | `trigfft.c` | Quarter-wave sine (`sinq`), `cost`, `sint`, and `ezfft` |
-| `test_fft.c` | 45-length (4-profile) test suite vs. direct $O(N^2)$ DFT/DCT |
+| `test_fft.c` | 60-length (4-profile) test suite vs. direct $O(N^2)$ DFT/DCT |
 | `bench_fft.c` | Single forward `rfft` and `cfft` latency microbenchmark |
 | `Makefile` | Builds static/shared libraries, tests, and benchmarks |
 
-## Benchmarks
+## Benchmark Summary
 
-Single forward transform latency measured on Ubuntu 24.04 (`-O2`, Intel
-Core i9-12900KS) comparing classic $O(n^2)$ general-prime passes
-(`make bench-classic`, `-DFFTPACK_NO_BLUESTEIN`) against the default 5-smooth
-($2^a \cdot 3^b \cdot 5^c$) Bluestein implementation (`make bench`, dispatched
-for prime factors $\ge 47$, or $\ge 79$ for odd composite real transforms):
+Single forward `rfft` latency measured on the same x86-64 machine (`-O2`,
+pinned to a single performance core):
 
-### Real Periodic FFT (`rfft`) Latency ($\mu\text{s}$)
+- **Classic**: `-DFFTPACK_NO_BLUESTEIN -DFFTPACK_NO_SIMD` (`make bench-classic`)
+- **Scalar**: Bluestein enabled, `-DFFTPACK_NO_SIMD` (`make bench-scalar`)
+- **128-bit SSE3**: Bluestein + `-msse3` (`make bench`)
+- **256-bit AVX2+FMA**: Bluestein + `-mavx2 -mfma` (`make bench-avx2`)
 
-| $n$ | Factorization | Classic (μs) | Bluestein (μs) | Speedup |
-| :--- | :--- | ---: | ---: | ---: |
-| **31** | Prime (`passg`) | 0.43 | 0.43 | 1.0× |
-| **43** | Prime (`passg`) | 0.62 | 0.62 | 1.0× |
-| **47** | Prime (crossover) | 0.76 | 0.54 | **1.4×** |
-| **53** | Prime | 0.98 | 0.67 | **1.5×** |
-| **61** | Prime | 1.34 | 0.88 | **1.5×** |
-| **84** | $2^2 \cdot 3 \cdot 7$ | 0.18 | 0.19 | 0.9× |
-| **127** | Prime | 6.39 | 1.48 | **4.3×** |
-| **219** | $3 \times 73$ | 2.98 | 3.01 | 1.0× |
-| **237** | $3 \times 79$ (crossover) | 3.50 | 3.15 | **1.1×** |
-| **249** | $3 \times 83$ | 3.88 | 3.74 | 1.0× |
-| **257** | $2^8 + 1$ | 27.40 | 4.35 | **6.3×** |
-| **267** | $3 \times 89$ | 4.38 | 3.78 | **1.2×** |
-| **509** | Prime | 109.08 | 7.60 | **14.4×** |
-| **1,009** | Prime | 438.38 | 19.10 | **23.0×** |
-| **3,149** | $47 \times 67$ | 39.52 | 39.10 | 1.0× |
-| **4,099** | Prime | 7,210.97 | 89.12 | **80.9×** |
-| **8,198** | $2 \times 4{,}099$ | 8,124.83 | 97.94 | **83.0×** |
-| **16,411** | Prime | 116,048.35 | 444.22 | **261.2×** |
-| **65,536** | $2^{16}$ | 204.73 | 206.81 | 1.0× |
-| **65,537** | $2^{16} + 1$ | 1,848,289.62 | 1,879.29 | **983.5×** |
+| `n` | Category | Classic | Scalar | SSE3 | AVX2+FMA | Speedup |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+|`29`|Prime (AVX cross)|0.32 μs|0.32 μs|0.32 μs|**0.13 μs**|**2.5x**|
+|`37`|Prime (SIMD cross)|0.55 μs|0.55 μs|0.23 μs|**0.18 μs**|**3.1x**|
+|`47`|Prime (scalar cross)|0.91 μs|0.50 μs|0.23 μs|**0.14 μs**|**6.5x**|
+|`53`|Prime (Bluestein)|1.18 μs|0.62 μs|0.28 μs|**0.17 μs**|**6.9x**|
+|`61`|Prime (Bluestein)|1.58 μs|0.78 μs|0.38 μs|**0.26 μs**|**6.1x**|
+|`127`|Prime (Bluestein)|7.18 μs|1.45 μs|0.61 μs|**0.35 μs**|**20.5x**|
+|`141`|`3*47` (AVX cross)|1.22 μs|1.23 μs|1.19 μs|**0.54 μs**|**2.3x**|
+|`177`|`3*59` (SIMD cross)|1.91 μs|1.90 μs|1.16 μs|**0.82 μs**|**2.3x**|
+|`237`|`3*79` (scalar cross)|3.39 μs|2.88 μs|1.51 μs|**1.07 μs**|**3.2x**|
+|`257`|Prime (Bluestein)|30.09 μs|3.75 μs|1.83 μs|**1.11 μs**|**27.1x**|
+|`509`|Prime (Bluestein)|118.23 μs|7.09 μs|2.97 μs|**1.72 μs**|**68.7x**|
+|`1009`|Prime (Bluestein)|466.82 μs|18.20 μs|8.56 μs|**5.42 μs**|**86.1x**|
+|`4099`|Prime (Bluestein)|7.80 ms|83.34 μs|39.25 μs|**31.23 μs**|**250x**|
+|`8198`|`2*4099` even blue|8.47 ms|90.44 μs|**42.34 μs**|44.16 μs|**200x**|
+|`16411`|Prime (Bluestein)|125.15 ms|432.93 μs|208.52 μs|**171.76 μs**|**729x**|
+|`65536`|Pow2 ($2^{16}$)|154.94 μs|157.02 μs|86.11 μs|**84.86 μs**|**1.8x**|
+|`65537`|Prime ($2^{16}+1$)|1.99 s|1.77 ms|**898.34 μs**|912.58 μs|**2,215x**|
 
-### Complex FFT (`cfft`) Latency ($\mu\text{s}$)
-
-| $n$ | Factorization | Classic (μs) | Bluestein (μs) | Speedup |
-| :--- | :--- | ---: | ---: | ---: |
-| **31** | Prime (`passg`) | 0.46 | 0.45 | 1.0× |
-| **43** | Prime (`passg`) | 0.93 | 0.93 | 1.0× |
-| **47** | Prime (crossover) | 1.11 | 0.62 | **1.8×** |
-| **53** | Prime | 1.42 | 0.74 | **1.9×** |
-| **61** | Prime | 1.87 | 0.97 | **1.9×** |
-| **84** | $2^2 \cdot 3 \cdot 7$ | 0.35 | 0.33 | 1.1× |
-| **127** | Prime | 8.17 | 1.63 | **5.0×** |
-| **219** | $3 \times 73$ | 4.56 | 3.28 | **1.4×** |
-| **237** | $3 \times 79$ | 5.34 | 3.08 | **1.7×** |
-| **249** | $3 \times 83$ | 5.89 | 3.66 | **1.6×** |
-| **257** | $2^8 + 1$ | 33.15 | 4.64 | **7.1×** |
-| **267** | $3 \times 89$ | 6.63 | 3.70 | **1.8×** |
-| **509** | Prime | 130.99 | 8.22 | **15.9×** |
-| **1,009** | Prime | 513.98 | 20.16 | **25.5×** |
-| **3,149** | $47 \times 67$ | 83.51 | 81.30 | 1.0× |
-| **4,099** | Prime | 8,562.22 | 93.96 | **91.1×** |
-| **8,198** | $2 \times 4{,}099$ | 10,707.12 | 193.16 | **55.4×** |
-| **16,411** | Prime | 136,465.07 | 456.95 | **298.6×** |
-| **65,536** | $2^{16}$ | 358.29 | 359.00 | 1.0× |
-| **65,537** | $2^{16} + 1$ | 2,171,151.58 | 2,002.03 | **1,084.5×** |
+*Note:* Speedup compares the fastest SIMD column against Classic. For
+L1/L2-resident compute-bound lengths (`29`–`4099`), AVX2+FMA adds **1.3x–3.4x**
+over 128-bit SSE3; at larger memory-bandwidth-bound lengths (`>= 8198`), SSE3
+and AVX2+FMA converge near cache/memory bandwidth limits.
 
 ## API & Buffer Sizing Reference
 
@@ -107,14 +117,15 @@ Every transform family requires pre-initialized workspace (`wsave`) and
 prime-factorization (`ifac`) buffers. The front portion of `wsave` is used as
 scratch memory during forward and backward passes (so `wsave` is not thread-safe
 to share concurrently without per-thread buffers), while `ifac` and the
-precomputed twiddle/chirp tables remain read-only after `*i()`. When all prime
-factors of the underlying transform length are $\le 43$, `wsave` matches the
-classic FFTPACK sizes below; for arbitrary lengths that may include prime
-factors $\ge 47$, call the corresponding `fftpack_*_wsave_len(n)` helper to
-query the exact required `float` element count (guaranteed $\le 27 \cdot n$
-across all seven transform families).
+precomputed twiddle/chirp tables remain read-only after `*i()`.  When all prime
+factors of the underlying transform length are below `BLUESTEIN_MIN_PRIME`
+(`29` with AVX, `37` with 128-bit SIMD, `47` in scalar mode), `wsave` matches
+the classic FFTPACK sizes below; for arbitrary lengths that may include larger
+prime factors, call the corresponding `fftpack_*_wsave_len(n)` helper to query
+the exact required `float` element count (guaranteed $\le 27 \cdot n$ across all
+seven transform families).
 
-For all routines, `ifac` requires **`int ifac[FFTPACK_IFAC_LEN]`** (`100`
+For all routines, `ifac` requires **`int ifac[FFTPACK_IFAC_LEN]`** (`140`
 integers), supporting transform lengths up to **`FFTPACK_MAX_N`**:
 
 * **64-bit platforms (`SIZE_MAX >= 2^64 - 1`):** $1 \le n \le 213{,}778{,}462$
@@ -224,9 +235,13 @@ void run_ezfft(int n, const float *input, float *reconstructed) {
 | `make` | Builds `libfft.a`, shared library, and `test_fft` |
 | `make static` | Builds only the static library (`libfft.a`) |
 | `make shared` | Builds only the shared library (`.so` / `.dylib` / `.dll`) |
-| `make test` | Runs the 45-length (4-profile) numerical verification suite |
-| `make bench` | Builds and runs `bench_fft` with Bluestein enabled |
-| `make bench-classic` | Runs `bench_fft_classic` (`-DFFTPACK_NO_BLUESTEIN`) |
+| `make test` | Runs the 60-length (4-profile) numerical verification suite |
+| `make test-avx2` | Builds and runs the test suite with `-mavx2 -mfma` |
+| `make test-arm64` | Cross-compile and run tests under QEMU ARM64 |
+| `make bench` | Builds and runs `bench_fft` with Bluestein and SSE3 SIMD |
+| `make bench-avx2` | Builds and runs `bench_fft_avx2` with `-mavx2 -mfma` |
+| `make bench-scalar` | Runs `bench_fft_scalar` (`-DFFTPACK_NO_SIMD`) |
+| `make bench-classic` | Runs `bench_fft_classic` (scalar, no Bluestein) |
 | `make sanitize` | Builds and runs `test_fft_san` with ASan and UBSan |
 | `make install` | Installs headers and libraries into `$(PREFIX)` |
 | `make clean` | Removes all compiled objects, libraries, and binaries |
@@ -270,6 +285,10 @@ From an **x64 Native Tools Command Prompt for VS**:
      fft.c cfft.c trigfft.c test_fft.c /Fe:test_fft_asan.exe
   test_fft_asan.exe
   ```
+
+* **SIMD acceleration:** 128-bit SSE2 is enabled automatically on x64 (`_M_X64`)
+  and on x86 with `/arch:SSE2`. Pass `/arch:AVX` or `/arch:AVX2` to enable
+  256-bit AVX/AVX2+FMA, or `/DFFTPACK_NO_SIMD` to compile pure scalar C.
 
 ## License
 

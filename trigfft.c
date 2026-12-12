@@ -15,7 +15,7 @@
    Swarztrauber at the National Center for Atmospheric Research in
    Boulder, CO USA.  They have been translated into standalone,
    goto-free C99 for FFTPACK-C99 and extended with O(n log n)
-   5-smooth Bluestein support for prime factors >= 47. */
+   5-smooth Bluestein support for large prime factors. */
 
 /* As the original fortran library is public domain, the C routines
    in this file are hereby released into the public domain as well. */

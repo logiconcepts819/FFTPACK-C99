@@ -7,6 +7,10 @@
 *.obj
 *.exe
 test_fft
+test_fft_arm64
+test_fft_avx2
 test_fft_san
 bench_fft
+bench_fft_avx2
+bench_fft_scalar
 bench_fft_classic

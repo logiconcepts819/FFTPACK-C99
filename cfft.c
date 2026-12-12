@@ -7,7 +7,7 @@
   file: cfft.c
   function: Complex fast discrete Fourier transforms and inverses
   notes: Goto-free C99 translation of Netlib FFTPACK cfft routines, extended
-         with O(n log n) 5-smooth Bluestein dispatch for prime factors >= 47
+         with O(n log n) 5-smooth Bluestein dispatch for large prime factors
 
  ****************************************************************************/
 
@@ -15,16 +15,17 @@
    NETLIB fftpack fortran library developed by Paul N. Swarztrauber at the
    National Center for Atmospheric Research in Boulder, CO USA.  They have been
    translated into standalone, goto-free C99 for FFTPACK-C99 and extended with
-   O(n log n) 5-smooth Bluestein support for prime factors >= 47. */
+   O(n log n) 5-smooth Bluestein support for large prime factors. */
 
 /* As the original fortran library is public domain, the C routines in this file
    are hereby released into the public domain as well. */
 
 #include <math.h>
+#include <string.h>
 #include "fft_internal.h"
 
-static inline void cfftf1(int n, float *c, float *ch, float *wa,
-                          const int *ifac, float isign);
+static void cfftf1(int n, float *c, float *ch, float *wa,
+                   const int *ifac, float isign);
 
 #ifndef FFTPACK_NO_BLUESTEIN
 /* Smallest 5-smooth integer (2^a * 3^b * 5^c) >= target */
@@ -64,14 +65,14 @@ static inline int bluestein_max_prime(const int *ifac) {
 
 static void cffti1(int n, float *wa, int *ifac) {
   static const int ntryh[4] = { 3, 4, 2, 5 };
-  static const float tpi = 6.28318530717958647692528676655900577f;
+  static const double tpi = 6.28318530717958647692528676655900577;
   int k1, l1, l2, ld, ii, ip, i, j, ido, ipm, nfm1, nf;
-  float argh, argld, fi, arg;
+  double argh, argld;
 
   fftpack_factor(n, ifac, ntryh);
 
   nf = ifac[1];
-  argh = tpi / (float)n;
+  argh = tpi / (double)n;
   i = 0;
   nfm1 = nf - 1;
   l1 = 1;
@@ -88,13 +89,11 @@ static void cffti1(int n, float *wa, int *ifac) {
 
     for (j = 0; j < ipm; j++) {
       ld += l1;
-      argld = (float)ld * argh;
-      fi = 0.0f;
+      argld = (double)ld * argh;
       for (ii = 0; ii < ido; ii++) {
-        arg = fi * argld;
-        wa[i++] = cosf(arg);
-        wa[i++] = sinf(arg);
-        fi += 1.0f;
+        double arg = (double)ii * argld;
+        wa[i++] = (float)cos(arg);
+        wa[i++] = (float)sin(arg);
       }
     }
     l1 = l2;
@@ -154,9 +153,7 @@ static void bluestein_init_prime(int ip, int m, float *chirp, float *kernel_fft,
     chirp[2 * k + 1] = (float)sin(angle);
   }
 
-  for (int k = 0; k < 2 * m; k++) {
-    kernel_fft[k] = 0.0f;
-  }
+  memset(kernel_fft, 0, (size_t)(2 * m) * sizeof(float));
   kernel_fft[0] = chirp[0];
   kernel_fft[1] = -chirp[1];
   for (int k = 1; k < ip; k++) {
@@ -169,6 +166,12 @@ static void bluestein_init_prime(int ip, int m, float *chirp, float *kernel_fft,
   }
 
   cfftf1(m, kernel_fft, scratch_ch, wa_pow2, ifac_pow2, -1.0f);
+
+  /* Fold 1/m inverse-convolution scaling into kernel_fft once at init time */
+  float inv_m = 1.0f / (float)m;
+  for (int k = 0; k < 2 * m; k++) {
+    kernel_fft[k] *= inv_m;
+  }
 }
 #endif
 
@@ -216,315 +219,709 @@ FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac) {
 #endif
 }
 
+/* ==========================================================================
+ * Direction-specialized Stockham complex radix-2, 3, 4, 5 passes.
+ * Specializing on compile-time ISIGN (-1.0f / +1.0f) eliminates runtime
+ * branch/sign-mask overhead inside inner SIMD loops.
+ * ========================================================================== */
+
+#ifdef FFTPACK_HAS_AVX
+#  define CFFT_AVX_PASS2_IDO2 \
+    for (; k <= l1 - 4; k += 4) { \
+      const float *p = cc + k * 4; \
+      v8f v0 = v8f_loadu(p); \
+      v8f v1 = v8f_loadu(p + 8); \
+      v8f t0v = _mm256_permute2f128_ps(v0, v1, 0x20); \
+      v8f t1v = _mm256_permute2f128_ps(v0, v1, 0x31); \
+      v8f c0 = _mm256_shuffle_ps(t0v, t1v, _MM_SHUFFLE(1, 0, 1, 0)); \
+      v8f c1 = _mm256_shuffle_ps(t0v, t1v, _MM_SHUFFLE(3, 2, 3, 2)); \
+      v8f_storeu(ch + k * 2,      v8f_add(c0, c1)); \
+      v8f_storeu(ch + k * 2 + t0, v8f_sub(c0, c1)); \
+    }
+#  define CFFT_AVX_PASS2_GEN(CMUL, CMUL8) \
+    if (ido >= 12 && (((uintptr_t)(h0) & 31u) == 16u)) { \
+      v4f a0   = v4f_loadu(c0); \
+      v4f a1   = v4f_loadu(c1); \
+      v4f w1   = v4f_loadu(wa1); \
+      v4f diff = v4f_sub(a0, a1); \
+      v4f_storeu(h0, v4f_add(a0, a1)); \
+      v4f_storeu(h1, CMUL(diff, w1)); \
+      i = 4; \
+    } \
+    for (; i <= ido - 8; i += 8) { \
+      v8f a0   = v8f_loadu(c0 + i); \
+      v8f a1   = v8f_loadu(c1 + i); \
+      v8f w1   = v8f_loadu(wa1 + i); \
+      v8f diff = v8f_sub(a0, a1); \
+      v8f_storeu(h0 + i, v8f_add(a0, a1)); \
+      v8f_storeu(h1 + i, CMUL8(diff, w1)); \
+    }
+#else
+#  define CFFT_AVX_PASS2_IDO2
+#  define CFFT_AVX_PASS2_GEN(CMUL, CMUL8)
+#endif
+
+#ifdef FFTPACK_HAS_SIMD
+#  define CFFT_SIMD_PASS2_IDO2 \
+    CFFT_AVX_PASS2_IDO2 \
+    for (; k <= l1 - 2; k += 2) { \
+      const float *p = cc + k * 4; \
+      v4f v0 = v4f_loadu(p); \
+      v4f v1 = v4f_loadu(p + 4); \
+      v4f c0 = v4f_lo_lo(v0, v1); \
+      v4f c1 = v4f_hi_hi(v0, v1); \
+      v4f_storeu(ch + k * 2,      v4f_add(c0, c1)); \
+      v4f_storeu(ch + k * 2 + t0, v4f_sub(c0, c1)); \
+    }
+#  define CFFT_SIMD_PASS2_GEN(CMUL, CMUL8) \
+    CFFT_AVX_PASS2_GEN(CMUL, CMUL8) \
+    for (; i <= ido - 4; i += 4) { \
+      v4f a0   = v4f_loadu(c0 + i); \
+      v4f a1   = v4f_loadu(c1 + i); \
+      v4f w1   = v4f_loadu(wa1 + i); \
+      v4f diff = v4f_sub(a0, a1); \
+      v4f_storeu(h0 + i, v4f_add(a0, a1)); \
+      v4f_storeu(h1 + i, CMUL(diff, w1)); \
+    }
+#else
+#  define CFFT_SIMD_PASS2_IDO2
+#  define CFFT_SIMD_PASS2_GEN(CMUL, CMUL8)
+#endif
+
 /* CC(ido, 2, l1), CH(ido, l1, 2) */
-static inline void pass2(int ido, int l1, const float *cc, float *ch,
-                         const float *wa1, float isign) {
-  int i, k;
-  int t0 = l1 * ido;
-  int c_step = 2 * ido;
-  int h_step = ido;
-
-  if (ido <= 2) {
-    for (k = 0; k < l1; k++) {
-      const float *c0 = cc + k * c_step;
-      const float *c1 = c0 + ido;
-      float *h0 = ch + k * h_step;
-      float *h1 = h0 + t0;
-      h0[0] = c0[0] + c1[0];
-      h1[0] = c0[0] - c1[0];
-      h0[1] = c0[1] + c1[1];
-      h1[1] = c0[1] - c1[1];
-    }
-    return;
-  }
-
-  for (k = 0; k < l1; k++) {
-    const float *c0 = cc + k * c_step;
-    const float *c1 = c0 + ido;
-    float *h0 = ch + k * h_step;
-    float *h1 = h0 + t0;
-    for (i = 0; i < ido; i += 2) {
-      float tr2 = c0[i] - c1[i];
-      float ti2 = c0[i + 1] - c1[i + 1];
-      h0[i]     = c0[i] + c1[i];
-      h0[i + 1] = c0[i + 1] + c1[i + 1];
-      h1[i]     = wa1[i] * tr2 - isign * wa1[i + 1] * ti2;
-      h1[i + 1] = wa1[i] * ti2 + isign * wa1[i + 1] * tr2;
-    }
-  }
+#define DEFINE_PASS2(NAME, ISIGN, CMUL, CMUL8) \
+static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
+                 float * FFTPACK_RESTRICT ch, \
+                 const float * FFTPACK_RESTRICT wa1) { \
+  int i, k; \
+  int t0 = l1 * ido; \
+  int c_step = 2 * ido; \
+  int h_step = ido; \
+  if (ido <= 2) { \
+    k = 0; \
+    CFFT_SIMD_PASS2_IDO2 \
+    for (; k < l1; k++) { \
+      const float *c0 = cc + k * c_step; \
+      const float *c1 = c0 + ido; \
+      float *h0 = ch + k * h_step; \
+      float *h1 = h0 + t0; \
+      h0[0] = c0[0] + c1[0]; \
+      h1[0] = c0[0] - c1[0]; \
+      h0[1] = c0[1] + c1[1]; \
+      h1[1] = c0[1] - c1[1]; \
+    } \
+    return; \
+  } \
+  for (k = 0; k < l1; k++) { \
+    const float *c0 = cc + k * c_step; \
+    const float *c1 = c0 + ido; \
+    float *h0 = ch + k * h_step; \
+    float *h1 = h0 + t0; \
+    i = 0; \
+    CFFT_SIMD_PASS2_GEN(CMUL, CMUL8) \
+    for (; i < ido; i += 2) { \
+      float tr2 = c0[i] - c1[i]; \
+      float ti2 = c0[i + 1] - c1[i + 1]; \
+      h0[i]     = c0[i] + c1[i]; \
+      h0[i + 1] = c0[i + 1] + c1[i + 1]; \
+      h1[i]     = wa1[i] * tr2 - (ISIGN) * wa1[i + 1] * ti2; \
+      h1[i + 1] = wa1[i] * ti2 + (ISIGN) * wa1[i + 1] * tr2; \
+    } \
+  } \
 }
+
+DEFINE_PASS2(pass2_fwd, -1.0f, v4f_cmul_conj, v8f_cmul_conj)
+DEFINE_PASS2(pass2_bwd, +1.0f, v4f_cmul,      v8f_cmul)
+
+#ifdef FFTPACK_HAS_AVX
+#  define CFFT_AVX_PASS3_GEN_DECL \
+    v8f vtaur8 = v8f_set1(taur); \
+    v8f vtaui8 = v8f_set1(taui);
+#  define CFFT_AVX_PASS3_GEN(CMUL8, MUL_NEG_I8) \
+    for (; i <= ido - 8; i += 8) { \
+      v8f a0 = v8f_loadu(c0 + i); \
+      v8f a1 = v8f_loadu(c1 + i); \
+      v8f a2 = v8f_loadu(c2 + i); \
+      v8f s12 = v8f_add(a1, a2); \
+      v8f c2v = v8f_fmadd(vtaur8, s12, a0); \
+      v8f c3v = MUL_NEG_I8(v8f_mul(vtaui8, v8f_sub(a1, a2))); \
+      v8f_storeu(h0 + i, v8f_add(a0, s12)); \
+      v8f_storeu(h1 + i, CMUL8(v8f_add(c2v, c3v), v8f_loadu(wa1 + i))); \
+      v8f_storeu(h2 + i, CMUL8(v8f_sub(c2v, c3v), v8f_loadu(wa2 + i))); \
+    }
+#else
+#  define CFFT_AVX_PASS3_GEN_DECL
+#  define CFFT_AVX_PASS3_GEN(CMUL8, MUL_NEG_I8)
+#endif
+
+#ifdef FFTPACK_HAS_SIMD
+#  define CFFT_SIMD_PASS3_IDO2(MUL_NEG_I) \
+    { \
+      v4f vtaur = v4f_set1(taur); \
+      v4f vtaui = v4f_set1(taui); \
+      for (; k <= l1 - 2; k += 2) { \
+        const float *p = cc + k * 6; \
+        v4f v0 = v4f_loadu(p); \
+        v4f v1 = v4f_loadu(p + 4); \
+        v4f v2 = v4f_loadu(p + 8); \
+        v4f a0 = v4f_lo_hi(v0, v1); \
+        v4f a1 = v4f_hi_lo(v0, v2); \
+        v4f a2 = v4f_lo_hi(v1, v2); \
+        v4f s12 = v4f_add(a1, a2); \
+        v4f c2v = v4f_fmadd(vtaur, s12, a0); \
+        v4f c3v = MUL_NEG_I(v4f_mul(vtaui, v4f_sub(a1, a2))); \
+        float *hp = ch + k * 2; \
+        v4f_storeu(hp,          v4f_add(a0, s12)); \
+        v4f_storeu(hp + t0,     v4f_add(c2v, c3v)); \
+        v4f_storeu(hp + 2 * t0, v4f_sub(c2v, c3v)); \
+      } \
+    }
+#  define CFFT_SIMD_PASS3_GEN_DECL \
+    CFFT_AVX_PASS3_GEN_DECL \
+    v4f vtaur = v4f_set1(taur); \
+    v4f vtaui = v4f_set1(taui);
+#  define CFFT_SIMD_PASS3_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+    CFFT_AVX_PASS3_GEN(CMUL8, MUL_NEG_I8) \
+    for (; i <= ido - 4; i += 4) { \
+      v4f a0 = v4f_loadu(c0 + i); \
+      v4f a1 = v4f_loadu(c1 + i); \
+      v4f a2 = v4f_loadu(c2 + i); \
+      v4f s12 = v4f_add(a1, a2); \
+      v4f c2v = v4f_fmadd(vtaur, s12, a0); \
+      v4f c3v = MUL_NEG_I(v4f_mul(vtaui, v4f_sub(a1, a2))); \
+      v4f_storeu(h0 + i, v4f_add(a0, s12)); \
+      v4f_storeu(h1 + i, CMUL(v4f_add(c2v, c3v), v4f_loadu(wa1 + i))); \
+      v4f_storeu(h2 + i, CMUL(v4f_sub(c2v, c3v), v4f_loadu(wa2 + i))); \
+    }
+#else
+#  define CFFT_SIMD_PASS3_IDO2(MUL_NEG_I)
+#  define CFFT_SIMD_PASS3_GEN_DECL
+#  define CFFT_SIMD_PASS3_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8)
+#endif
 
 /* CC(ido, 3, l1), CH(ido, l1, 3) */
-static inline void pass3(int ido, int l1, const float *cc, float *ch,
-                         const float *wa1, const float *wa2, float isign) {
-  static const float taur = -0.5f;
-  const float taui = isign * 0.86602540378443864676372317075293618f;
-  int i, k;
-  int t0 = l1 * ido;
-  int c_step = 3 * ido;
-  int h_step = ido;
-
-  if (ido == 2) {
-    for (k = 0; k < l1; k++) {
-      const float *c0 = cc + k * c_step;
-      const float *c1 = c0 + ido;
-      const float *c2 = c1 + ido;
-      float *h0 = ch + k * h_step;
-      float *h1 = h0 + t0;
-      float *h2 = h1 + t0;
-      float tr2 = c1[0] + c2[0];
-      float cr2 = c0[0] + taur * tr2;
-      float ti2 = c1[1] + c2[1];
-      float ci2 = c0[1] + taur * ti2;
-      float cr3 = taui * (c1[0] - c2[0]);
-      float ci3 = taui * (c1[1] - c2[1]);
-      h0[0] = c0[0] + tr2;
-      h0[1] = c0[1] + ti2;
-      h1[0] = cr2 - ci3;
-      h1[1] = ci2 + cr3;
-      h2[0] = cr2 + ci3;
-      h2[1] = ci2 - cr3;
-    }
-    return;
-  }
-
-  for (k = 0; k < l1; k++) {
-    const float *c0 = cc + k * c_step;
-    const float *c1 = c0 + ido;
-    const float *c2 = c1 + ido;
-    float *h0 = ch + k * h_step;
-    float *h1 = h0 + t0;
-    float *h2 = h1 + t0;
-    for (i = 0; i < ido; i += 2) {
-      float tr2 = c1[i] + c2[i];
-      float cr2 = c0[i] + taur * tr2;
-      float ti2 = c1[i + 1] + c2[i + 1];
-      float ci2 = c0[i + 1] + taur * ti2;
-      float cr3 = taui * (c1[i] - c2[i]);
-      float ci3 = taui * (c1[i + 1] - c2[i + 1]);
-      float dr2 = cr2 - ci3;
-      float dr3 = cr2 + ci3;
-      float di2 = ci2 + cr3;
-      float di3 = ci2 - cr3;
-      h0[i]     = c0[i] + tr2;
-      h0[i + 1] = c0[i + 1] + ti2;
-      h1[i]     = wa1[i] * dr2 - isign * wa1[i + 1] * di2;
-      h1[i + 1] = wa1[i] * di2 + isign * wa1[i + 1] * dr2;
-      h2[i]     = wa2[i] * dr3 - isign * wa2[i + 1] * di3;
-      h2[i + 1] = wa2[i] * di3 + isign * wa2[i + 1] * dr3;
-    }
-  }
+#define DEFINE_PASS3(NAME, ISIGN, CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
+                 float * FFTPACK_RESTRICT ch, \
+                 const float * FFTPACK_RESTRICT wa1, \
+                 const float * FFTPACK_RESTRICT wa2) { \
+  static const float taur = -0.5f; \
+  static const float taui = 0.86602540378443864676372317075293618f; \
+  int i, k; \
+  int t0 = l1 * ido; \
+  int c_step = 3 * ido; \
+  int h_step = ido; \
+  if (ido == 2) { \
+    k = 0; \
+    CFFT_SIMD_PASS3_IDO2(MUL_NEG_I) \
+    for (; k < l1; k++) { \
+      const float *c0 = cc + k * c_step; \
+      const float *c1 = c0 + ido; \
+      const float *c2 = c1 + ido; \
+      float *h0 = ch + k * h_step; \
+      float *h1 = h0 + t0; \
+      float *h2 = h1 + t0; \
+      float tr2 = c1[0] + c2[0]; \
+      float cr2 = c0[0] + taur * tr2; \
+      float ti2 = c1[1] + c2[1]; \
+      float ci2 = c0[1] + taur * ti2; \
+      float cr3 = (ISIGN) * taui * (c1[0] - c2[0]); \
+      float ci3 = (ISIGN) * taui * (c1[1] - c2[1]); \
+      h0[0] = c0[0] + tr2; \
+      h0[1] = c0[1] + ti2; \
+      h1[0] = cr2 - ci3; \
+      h1[1] = ci2 + cr3; \
+      h2[0] = cr2 + ci3; \
+      h2[1] = ci2 - cr3; \
+    } \
+    return; \
+  } \
+  { \
+    CFFT_SIMD_PASS3_GEN_DECL \
+    for (k = 0; k < l1; k++) { \
+      const float *c0 = cc + k * c_step; \
+      const float *c1 = c0 + ido; \
+      const float *c2 = c1 + ido; \
+      float *h0 = ch + k * h_step; \
+      float *h1 = h0 + t0; \
+      float *h2 = h1 + t0; \
+      i = 0; \
+      CFFT_SIMD_PASS3_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+      for (; i < ido; i += 2) { \
+        float tr2 = c1[i] + c2[i]; \
+        float cr2 = c0[i] + taur * tr2; \
+        float ti2 = c1[i + 1] + c2[i + 1]; \
+        float ci2 = c0[i + 1] + taur * ti2; \
+        float cr3 = (ISIGN) * taui * (c1[i] - c2[i]); \
+        float ci3 = (ISIGN) * taui * (c1[i + 1] - c2[i + 1]); \
+        float dr2 = cr2 - ci3; \
+        float dr3 = cr2 + ci3; \
+        float di2 = ci2 + cr3; \
+        float di3 = ci2 - cr3; \
+        h0[i]     = c0[i] + tr2; \
+        h0[i + 1] = c0[i + 1] + ti2; \
+        h1[i]     = wa1[i] * dr2 - (ISIGN) * wa1[i + 1] * di2; \
+        h1[i + 1] = wa1[i] * di2 + (ISIGN) * wa1[i + 1] * dr2; \
+        h2[i]     = wa2[i] * dr3 - (ISIGN) * wa2[i + 1] * di3; \
+        h2[i + 1] = wa2[i] * di3 + (ISIGN) * wa2[i + 1] * dr3; \
+      } \
+    } \
+  } \
 }
+
+DEFINE_PASS3(pass3_fwd, -1.0f, v4f_cmul_conj, v4f_mul_neg_i_neg,
+             v8f_cmul_conj, v8f_mul_neg_i_neg)
+DEFINE_PASS3(pass3_bwd, +1.0f, v4f_cmul,      v4f_mul_neg_i_pos,
+             v8f_cmul,      v8f_mul_neg_i_pos)
+
+#ifdef FFTPACK_HAS_AVX
+#  define CFFT_AVX_PASS4_IDO2(MUL_NEG_I8) \
+    for (; k <= l1 - 4; k += 4) { \
+      const float *p = cc + k * 8; \
+      v8f v0 = v8f_loadu(p); \
+      v8f v1 = v8f_loadu(p + 8); \
+      v8f v2 = v8f_loadu(p + 16); \
+      v8f v3 = v8f_loadu(p + 24); \
+      v8f p01_lo = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(1, 0, 1, 0)); \
+      v8f p01_hi = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 2, 3, 2)); \
+      v8f p23_lo = _mm256_shuffle_ps(v2, v3, _MM_SHUFFLE(1, 0, 1, 0)); \
+      v8f p23_hi = _mm256_shuffle_ps(v2, v3, _MM_SHUFFLE(3, 2, 3, 2)); \
+      v8f a0 = _mm256_permute2f128_ps(p01_lo, p23_lo, 0x20); \
+      v8f a2 = _mm256_permute2f128_ps(p01_lo, p23_lo, 0x31); \
+      v8f a1 = _mm256_permute2f128_ps(p01_hi, p23_hi, 0x20); \
+      v8f a3 = _mm256_permute2f128_ps(p01_hi, p23_hi, 0x31); \
+      v8f t2 = v8f_add(a0, a2); \
+      v8f t1 = v8f_sub(a0, a2); \
+      v8f t3 = v8f_add(a1, a3); \
+      v8f t4 = MUL_NEG_I8(v8f_sub(a1, a3)); \
+      float *hp = ch + k * 2; \
+      v8f_storeu(hp,          v8f_add(t2, t3)); \
+      v8f_storeu(hp + t0,     v8f_add(t1, t4)); \
+      v8f_storeu(hp + 2 * t0, v8f_sub(t2, t3)); \
+      v8f_storeu(hp + 3 * t0, v8f_sub(t1, t4)); \
+    }
+#  define CFFT_AVX_PASS4_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+    if (ido >= 12 && (((uintptr_t)(h0) & 31u) == 16u)) { \
+      v4f a0 = v4f_loadu(c0); \
+      v4f a1 = v4f_loadu(c1); \
+      v4f a2 = v4f_loadu(c2); \
+      v4f a3 = v4f_loadu(c3); \
+      v4f t2 = v4f_add(a0, a2); \
+      v4f t1 = v4f_sub(a0, a2); \
+      v4f t3 = v4f_add(a1, a3); \
+      v4f t4 = MUL_NEG_I(v4f_sub(a1, a3)); \
+      v4f_storeu(h0, v4f_add(t2, t3)); \
+      v4f_storeu(h1, CMUL(v4f_add(t1, t4), v4f_loadu(wa1))); \
+      v4f_storeu(h2, CMUL(v4f_sub(t2, t3), v4f_loadu(wa2))); \
+      v4f_storeu(h3, CMUL(v4f_sub(t1, t4), v4f_loadu(wa3))); \
+      i = 4; \
+    } \
+    for (; i <= ido - 8; i += 8) { \
+      v8f a0 = v8f_loadu(c0 + i); \
+      v8f a1 = v8f_loadu(c1 + i); \
+      v8f a2 = v8f_loadu(c2 + i); \
+      v8f a3 = v8f_loadu(c3 + i); \
+      v8f t2 = v8f_add(a0, a2); \
+      v8f t1 = v8f_sub(a0, a2); \
+      v8f t3 = v8f_add(a1, a3); \
+      v8f t4 = MUL_NEG_I8(v8f_sub(a1, a3)); \
+      v8f_storeu(h0 + i, v8f_add(t2, t3)); \
+      v8f_storeu(h1 + i, CMUL8(v8f_add(t1, t4), v8f_loadu(wa1 + i))); \
+      v8f_storeu(h2 + i, CMUL8(v8f_sub(t2, t3), v8f_loadu(wa2 + i))); \
+      v8f_storeu(h3 + i, CMUL8(v8f_sub(t1, t4), v8f_loadu(wa3 + i))); \
+    }
+#else
+#  define CFFT_AVX_PASS4_IDO2(MUL_NEG_I8)
+#  define CFFT_AVX_PASS4_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8)
+#endif
+
+#ifdef FFTPACK_HAS_SIMD
+#  define CFFT_SIMD_PASS4_IDO2(MUL_NEG_I, MUL_NEG_I8) \
+    CFFT_AVX_PASS4_IDO2(MUL_NEG_I8) \
+    for (; k <= l1 - 2; k += 2) { \
+      const float *p = cc + k * 8; \
+      v4f v0 = v4f_loadu(p); \
+      v4f v1 = v4f_loadu(p + 4); \
+      v4f v2 = v4f_loadu(p + 8); \
+      v4f v3 = v4f_loadu(p + 12); \
+      v4f a0 = v4f_lo_lo(v0, v2); \
+      v4f a1 = v4f_hi_hi(v0, v2); \
+      v4f a2 = v4f_lo_lo(v1, v3); \
+      v4f a3 = v4f_hi_hi(v1, v3); \
+      v4f t2 = v4f_add(a0, a2); \
+      v4f t1 = v4f_sub(a0, a2); \
+      v4f t3 = v4f_add(a1, a3); \
+      v4f t4 = MUL_NEG_I(v4f_sub(a1, a3)); \
+      float *hp = ch + k * 2; \
+      v4f_storeu(hp,          v4f_add(t2, t3)); \
+      v4f_storeu(hp + t0,     v4f_add(t1, t4)); \
+      v4f_storeu(hp + 2 * t0, v4f_sub(t2, t3)); \
+      v4f_storeu(hp + 3 * t0, v4f_sub(t1, t4)); \
+    }
+#  define CFFT_SIMD_PASS4_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+    CFFT_AVX_PASS4_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+    for (; i <= ido - 4; i += 4) { \
+      v4f a0 = v4f_loadu(c0 + i); \
+      v4f a1 = v4f_loadu(c1 + i); \
+      v4f a2 = v4f_loadu(c2 + i); \
+      v4f a3 = v4f_loadu(c3 + i); \
+      v4f t2 = v4f_add(a0, a2); \
+      v4f t1 = v4f_sub(a0, a2); \
+      v4f t3 = v4f_add(a1, a3); \
+      v4f t4 = MUL_NEG_I(v4f_sub(a1, a3)); \
+      v4f_storeu(h0 + i, v4f_add(t2, t3)); \
+      v4f_storeu(h1 + i, CMUL(v4f_add(t1, t4), v4f_loadu(wa1 + i))); \
+      v4f_storeu(h2 + i, CMUL(v4f_sub(t2, t3), v4f_loadu(wa2 + i))); \
+      v4f_storeu(h3 + i, CMUL(v4f_sub(t1, t4), v4f_loadu(wa3 + i))); \
+    }
+#else
+#  define CFFT_SIMD_PASS4_IDO2(MUL_NEG_I, MUL_NEG_I8)
+#  define CFFT_SIMD_PASS4_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8)
+#endif
 
 /* CC(ido, 4, l1), CH(ido, l1, 4) */
-static inline void pass4(int ido, int l1, const float *cc, float *ch,
-                         const float *wa1, const float *wa2, const float *wa3,
-                         float isign) {
-  int i, k;
-  int t0 = l1 * ido;
-  int c_step = 4 * ido;
-  int h_step = ido;
-
-  if (ido == 2) {
-    for (k = 0; k < l1; k++) {
-      const float *c0 = cc + k * c_step;
-      const float *c1 = c0 + ido;
-      const float *c2 = c1 + ido;
-      const float *c3 = c2 + ido;
-      float *h0 = ch + k * h_step;
-      float *h1 = h0 + t0;
-      float *h2 = h1 + t0;
-      float *h3 = h2 + t0;
-      float ti1 = c0[1] - c2[1];
-      float ti2 = c0[1] + c2[1];
-      float tr4 = isign * (c3[1] - c1[1]);
-      float ti3 = c1[1] + c3[1];
-      float tr1 = c0[0] - c2[0];
-      float tr2 = c0[0] + c2[0];
-      float ti4 = isign * (c1[0] - c3[0]);
-      float tr3 = c1[0] + c3[0];
-      h0[0] = tr2 + tr3;
-      h2[0] = tr2 - tr3;
-      h0[1] = ti2 + ti3;
-      h2[1] = ti2 - ti3;
-      h1[0] = tr1 + tr4;
-      h3[0] = tr1 - tr4;
-      h1[1] = ti1 + ti4;
-      h3[1] = ti1 - ti4;
-    }
-    return;
-  }
-
-  for (k = 0; k < l1; k++) {
-    const float *c0 = cc + k * c_step;
-    const float *c1 = c0 + ido;
-    const float *c2 = c1 + ido;
-    const float *c3 = c2 + ido;
-    float *h0 = ch + k * h_step;
-    float *h1 = h0 + t0;
-    float *h2 = h1 + t0;
-    float *h3 = h2 + t0;
-    for (i = 0; i < ido; i += 2) {
-      float ti1 = c0[i + 1] - c2[i + 1];
-      float ti2 = c0[i + 1] + c2[i + 1];
-      float ti3 = c1[i + 1] + c3[i + 1];
-      float tr4 = isign * (c3[i + 1] - c1[i + 1]);
-      float tr1 = c0[i] - c2[i];
-      float tr2 = c0[i] + c2[i];
-      float ti4 = isign * (c1[i] - c3[i]);
-      float tr3 = c1[i] + c3[i];
-      float cr3 = tr2 - tr3;
-      float ci3 = ti2 - ti3;
-      float cr2 = tr1 + tr4;
-      float cr4 = tr1 - tr4;
-      float ci2 = ti1 + ti4;
-      float ci4 = ti1 - ti4;
-      h0[i]     = tr2 + tr3;
-      h0[i + 1] = ti2 + ti3;
-      h1[i]     = wa1[i] * cr2 - isign * wa1[i + 1] * ci2;
-      h1[i + 1] = wa1[i] * ci2 + isign * wa1[i + 1] * cr2;
-      h2[i]     = wa2[i] * cr3 - isign * wa2[i + 1] * ci3;
-      h2[i + 1] = wa2[i] * ci3 + isign * wa2[i + 1] * cr3;
-      h3[i]     = wa3[i] * cr4 - isign * wa3[i + 1] * ci4;
-      h3[i + 1] = wa3[i] * ci4 + isign * wa3[i + 1] * cr4;
-    }
-  }
+#define DEFINE_PASS4(NAME, ISIGN, CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
+                 float * FFTPACK_RESTRICT ch, \
+                 const float * FFTPACK_RESTRICT wa1, \
+                 const float * FFTPACK_RESTRICT wa2, \
+                 const float * FFTPACK_RESTRICT wa3) { \
+  int i, k; \
+  int t0 = l1 * ido; \
+  int c_step = 4 * ido; \
+  int h_step = ido; \
+  if (ido == 2) { \
+    k = 0; \
+    CFFT_SIMD_PASS4_IDO2(MUL_NEG_I, MUL_NEG_I8) \
+    for (; k < l1; k++) { \
+      const float *c0 = cc + k * c_step; \
+      const float *c1 = c0 + ido; \
+      const float *c2 = c1 + ido; \
+      const float *c3 = c2 + ido; \
+      float *h0 = ch + k * h_step; \
+      float *h1 = h0 + t0; \
+      float *h2 = h1 + t0; \
+      float *h3 = h2 + t0; \
+      float ti1 = c0[1] - c2[1]; \
+      float ti2 = c0[1] + c2[1]; \
+      float tr4 = (ISIGN) * (c3[1] - c1[1]); \
+      float ti3 = c1[1] + c3[1]; \
+      float tr1 = c0[0] - c2[0]; \
+      float tr2 = c0[0] + c2[0]; \
+      float ti4 = (ISIGN) * (c1[0] - c3[0]); \
+      float tr3 = c1[0] + c3[0]; \
+      h0[0] = tr2 + tr3; \
+      h2[0] = tr2 - tr3; \
+      h0[1] = ti2 + ti3; \
+      h2[1] = ti2 - ti3; \
+      h1[0] = tr1 + tr4; \
+      h3[0] = tr1 - tr4; \
+      h1[1] = ti1 + ti4; \
+      h3[1] = ti1 - ti4; \
+    } \
+    return; \
+  } \
+  for (k = 0; k < l1; k++) { \
+    const float *c0 = cc + k * c_step; \
+    const float *c1 = c0 + ido; \
+    const float *c2 = c1 + ido; \
+    const float *c3 = c2 + ido; \
+    float *h0 = ch + k * h_step; \
+    float *h1 = h0 + t0; \
+    float *h2 = h1 + t0; \
+    float *h3 = h2 + t0; \
+    i = 0; \
+    CFFT_SIMD_PASS4_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+    for (; i < ido; i += 2) { \
+      float ti1 = c0[i + 1] - c2[i + 1]; \
+      float ti2 = c0[i + 1] + c2[i + 1]; \
+      float ti3 = c1[i + 1] + c3[i + 1]; \
+      float tr4 = (ISIGN) * (c3[i + 1] - c1[i + 1]); \
+      float tr1 = c0[i] - c2[i]; \
+      float tr2 = c0[i] + c2[i]; \
+      float ti4 = (ISIGN) * (c1[i] - c3[i]); \
+      float tr3 = c1[i] + c3[i]; \
+      float cr3 = tr2 - tr3; \
+      float ci3 = ti2 - ti3; \
+      float cr2 = tr1 + tr4; \
+      float cr4 = tr1 - tr4; \
+      float ci2 = ti1 + ti4; \
+      float ci4 = ti1 - ti4; \
+      h0[i]     = tr2 + tr3; \
+      h0[i + 1] = ti2 + ti3; \
+      h1[i]     = wa1[i] * cr2 - (ISIGN) * wa1[i + 1] * ci2; \
+      h1[i + 1] = wa1[i] * ci2 + (ISIGN) * wa1[i + 1] * cr2; \
+      h2[i]     = wa2[i] * cr3 - (ISIGN) * wa2[i + 1] * ci3; \
+      h2[i + 1] = wa2[i] * ci3 + (ISIGN) * wa2[i + 1] * cr3; \
+      h3[i]     = wa3[i] * cr4 - (ISIGN) * wa3[i + 1] * ci4; \
+      h3[i + 1] = wa3[i] * ci4 + (ISIGN) * wa3[i + 1] * cr4; \
+    } \
+  } \
 }
+
+DEFINE_PASS4(pass4_fwd, -1.0f, v4f_cmul_conj, v4f_mul_neg_i_neg,
+             v8f_cmul_conj, v8f_mul_neg_i_neg)
+DEFINE_PASS4(pass4_bwd, +1.0f, v4f_cmul,      v4f_mul_neg_i_pos,
+             v8f_cmul,      v8f_mul_neg_i_pos)
+
+#ifdef FFTPACK_HAS_AVX
+#  define CFFT_AVX_PASS5_GEN_DECL \
+    v8f vtr11_8 = v8f_set1(tr11); \
+    v8f vti11_8 = v8f_set1(ti11); \
+    v8f vtr12_8 = v8f_set1(tr12); \
+    v8f vti12_8 = v8f_set1(ti12);
+#  define CFFT_AVX_PASS5_GEN(CMUL8, MUL_NEG_I8) \
+    for (; i <= ido - 8; i += 8) { \
+      v8f a0  = v8f_loadu(c0 + i); \
+      v8f a1  = v8f_loadu(c1 + i); \
+      v8f a4  = v8f_loadu(c4 + i); \
+      v8f s14 = v8f_add(a1, a4); \
+      v8f d14 = v8f_sub(a1, a4); \
+      v8f a2  = v8f_loadu(c2 + i); \
+      v8f a3  = v8f_loadu(c3 + i); \
+      v8f s23 = v8f_add(a2, a3); \
+      v8f d23 = v8f_sub(a2, a3); \
+      v8f_storeu(h0 + i, v8f_add(a0, v8f_add(s14, s23))); \
+      v8f c2v = v8f_fmadd(vtr12_8, s23, v8f_fmadd(vtr11_8, s14, a0)); \
+      v8f c5v = MUL_NEG_I8(v8f_fmadd(vti12_8, d23, v8f_mul(vti11_8, d14))); \
+      v8f_storeu(h1 + i, CMUL8(v8f_add(c2v, c5v), v8f_loadu(wa1 + i))); \
+      v8f_storeu(h4 + i, CMUL8(v8f_sub(c2v, c5v), v8f_loadu(wa4 + i))); \
+      v8f c3v = v8f_fmadd(vtr11_8, s23, v8f_fmadd(vtr12_8, s14, a0)); \
+      v8f c4v = MUL_NEG_I8(v8f_fnmadd(vti11_8, d23, v8f_mul(vti12_8, d14))); \
+      v8f_storeu(h2 + i, CMUL8(v8f_add(c3v, c4v), v8f_loadu(wa2 + i))); \
+      v8f_storeu(h3 + i, CMUL8(v8f_sub(c3v, c4v), v8f_loadu(wa3 + i))); \
+    }
+#else
+#  define CFFT_AVX_PASS5_GEN_DECL
+#  define CFFT_AVX_PASS5_GEN(CMUL8, MUL_NEG_I8)
+#endif
+
+#ifdef FFTPACK_HAS_SIMD
+#  define CFFT_SIMD_PASS5_IDO2(MUL_NEG_I) \
+    { \
+      v4f vtr11 = v4f_set1(tr11); \
+      v4f vti11 = v4f_set1(ti11); \
+      v4f vtr12 = v4f_set1(tr12); \
+      v4f vti12 = v4f_set1(ti12); \
+      for (; k <= l1 - 2; k += 2) { \
+        const float *p = cc + k * 10; \
+        v4f v0 = v4f_loadu(p); \
+        v4f v1 = v4f_loadu(p + 4); \
+        v4f v2 = v4f_loadu(p + 8); \
+        v4f v3 = v4f_loadu(p + 12); \
+        v4f v4 = v4f_loadu(p + 16); \
+        v4f a0 = v4f_lo_hi(v0, v2); \
+        v4f a1 = v4f_hi_lo(v0, v3); \
+        v4f a2 = v4f_lo_hi(v1, v3); \
+        v4f a3 = v4f_hi_lo(v1, v4); \
+        v4f a4 = v4f_lo_hi(v2, v4); \
+        v4f s14 = v4f_add(a1, a4); \
+        v4f d14 = v4f_sub(a1, a4); \
+        v4f s23 = v4f_add(a2, a3); \
+        v4f d23 = v4f_sub(a2, a3); \
+        float *hp = ch + k * 2; \
+        v4f_storeu(hp, v4f_add(a0, v4f_add(s14, s23))); \
+        v4f c2v = v4f_fmadd(vtr12, s23, v4f_fmadd(vtr11, s14, a0)); \
+        v4f c5v = MUL_NEG_I(v4f_fmadd(vti12, d23, v4f_mul(vti11, d14))); \
+        v4f_storeu(hp + t0,     v4f_add(c2v, c5v)); \
+        v4f_storeu(hp + 4 * t0, v4f_sub(c2v, c5v)); \
+        v4f c3v = v4f_fmadd(vtr11, s23, v4f_fmadd(vtr12, s14, a0)); \
+        v4f c4v = MUL_NEG_I(v4f_fnmadd(vti11, d23, v4f_mul(vti12, d14))); \
+        v4f_storeu(hp + 2 * t0, v4f_add(c3v, c4v)); \
+        v4f_storeu(hp + 3 * t0, v4f_sub(c3v, c4v)); \
+      } \
+    }
+#  define CFFT_SIMD_PASS5_GEN_DECL \
+    CFFT_AVX_PASS5_GEN_DECL \
+    v4f vtr11 = v4f_set1(tr11); \
+    v4f vti11 = v4f_set1(ti11); \
+    v4f vtr12 = v4f_set1(tr12); \
+    v4f vti12 = v4f_set1(ti12);
+#  define CFFT_SIMD_PASS5_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+    CFFT_AVX_PASS5_GEN(CMUL8, MUL_NEG_I8) \
+    for (; i <= ido - 4; i += 4) { \
+      v4f a0  = v4f_loadu(c0 + i); \
+      v4f a1  = v4f_loadu(c1 + i); \
+      v4f a4  = v4f_loadu(c4 + i); \
+      v4f s14 = v4f_add(a1, a4); \
+      v4f d14 = v4f_sub(a1, a4); \
+      v4f a2  = v4f_loadu(c2 + i); \
+      v4f a3  = v4f_loadu(c3 + i); \
+      v4f s23 = v4f_add(a2, a3); \
+      v4f d23 = v4f_sub(a2, a3); \
+      v4f_storeu(h0 + i, v4f_add(a0, v4f_add(s14, s23))); \
+      v4f c2v = v4f_fmadd(vtr12, s23, v4f_fmadd(vtr11, s14, a0)); \
+      v4f c5v = MUL_NEG_I(v4f_fmadd(vti12, d23, v4f_mul(vti11, d14))); \
+      v4f_storeu(h1 + i, CMUL(v4f_add(c2v, c5v), v4f_loadu(wa1 + i))); \
+      v4f_storeu(h4 + i, CMUL(v4f_sub(c2v, c5v), v4f_loadu(wa4 + i))); \
+      v4f c3v = v4f_fmadd(vtr11, s23, v4f_fmadd(vtr12, s14, a0)); \
+      v4f c4v = MUL_NEG_I(v4f_fnmadd(vti11, d23, v4f_mul(vti12, d14))); \
+      v4f_storeu(h2 + i, CMUL(v4f_add(c3v, c4v), v4f_loadu(wa2 + i))); \
+      v4f_storeu(h3 + i, CMUL(v4f_sub(c3v, c4v), v4f_loadu(wa3 + i))); \
+    }
+#else
+#  define CFFT_SIMD_PASS5_IDO2(MUL_NEG_I)
+#  define CFFT_SIMD_PASS5_GEN_DECL
+#  define CFFT_SIMD_PASS5_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8)
+#endif
 
 /* CC(ido, 5, l1), CH(ido, l1, 5) */
-static inline void pass5(int ido, int l1, const float *cc, float *ch,
-                         const float *wa1, const float *wa2, const float *wa3,
-                         const float *wa4, float isign) {
-  static const float tr11 = 0.30901699437494742410229341718281906f;
-  const float ti11 = isign * 0.95105651629515357211643933337938214f;
-  static const float tr12 = -0.80901699437494742410229341718281906f;
-  const float ti12 = isign * 0.58778525229247312916870595463907277f;
-  int i, k;
-  int t0 = l1 * ido;
-  int c_step = 5 * ido;
-  int h_step = ido;
-
-  if (ido == 2) {
-    for (k = 0; k < l1; k++) {
-      const float *c0 = cc + k * c_step;
-      const float *c1 = c0 + ido;
-      const float *c2 = c1 + ido;
-      const float *c3 = c2 + ido;
-      const float *c4 = c3 + ido;
-      float *h0 = ch + k * h_step;
-      float *h1 = h0 + t0;
-      float *h2 = h1 + t0;
-      float *h3 = h2 + t0;
-      float *h4 = h3 + t0;
-      float ti5 = c1[1] - c4[1];
-      float ti2 = c1[1] + c4[1];
-      float ti4 = c2[1] - c3[1];
-      float ti3 = c2[1] + c3[1];
-      float tr5 = c1[0] - c4[0];
-      float tr2 = c1[0] + c4[0];
-      float tr4 = c2[0] - c3[0];
-      float tr3 = c2[0] + c3[0];
-      float cr2 = c0[0] + tr11 * tr2 + tr12 * tr3;
-      float ci2 = c0[1] + tr11 * ti2 + tr12 * ti3;
-      float cr3 = c0[0] + tr12 * tr2 + tr11 * tr3;
-      float ci3 = c0[1] + tr12 * ti2 + tr11 * ti3;
-      float cr5 = ti11 * tr5 + ti12 * tr4;
-      float ci5 = ti11 * ti5 + ti12 * ti4;
-      float cr4 = ti12 * tr5 - ti11 * tr4;
-      float ci4 = ti12 * ti5 - ti11 * ti4;
-      h0[0] = c0[0] + tr2 + tr3;
-      h0[1] = c0[1] + ti2 + ti3;
-      h1[0] = cr2 - ci5;
-      h1[1] = ci2 + cr5;
-      h2[0] = cr3 - ci4;
-      h2[1] = ci3 + cr4;
-      h3[0] = cr3 + ci4;
-      h3[1] = ci3 - cr4;
-      h4[0] = cr2 + ci5;
-      h4[1] = ci2 - cr5;
-    }
-    return;
-  }
-
-  for (k = 0; k < l1; k++) {
-    const float *c0 = cc + k * c_step;
-    const float *c1 = c0 + ido;
-    const float *c2 = c1 + ido;
-    const float *c3 = c2 + ido;
-    const float *c4 = c3 + ido;
-    float *h0 = ch + k * h_step;
-    float *h1 = h0 + t0;
-    float *h2 = h1 + t0;
-    float *h3 = h2 + t0;
-    float *h4 = h3 + t0;
-    for (i = 0; i < ido; i += 2) {
-      float ti5 = c1[i + 1] - c4[i + 1];
-      float ti2 = c1[i + 1] + c4[i + 1];
-      float ti4 = c2[i + 1] - c3[i + 1];
-      float ti3 = c2[i + 1] + c3[i + 1];
-      float tr5 = c1[i] - c4[i];
-      float tr2 = c1[i] + c4[i];
-      float tr4 = c2[i] - c3[i];
-      float tr3 = c2[i] + c3[i];
-      float cr2 = c0[i] + tr11 * tr2 + tr12 * tr3;
-      float ci2 = c0[i + 1] + tr11 * ti2 + tr12 * ti3;
-      float cr3 = c0[i] + tr12 * tr2 + tr11 * tr3;
-      float ci3 = c0[i + 1] + tr12 * ti2 + tr11 * ti3;
-      float cr5 = ti11 * tr5 + ti12 * tr4;
-      float ci5 = ti11 * ti5 + ti12 * ti4;
-      float cr4 = ti12 * tr5 - ti11 * tr4;
-      float ci4 = ti12 * ti5 - ti11 * ti4;
-      float dr3 = cr3 - ci4;
-      float dr4 = cr3 + ci4;
-      float di3 = ci3 + cr4;
-      float di4 = ci3 - cr4;
-      float dr5 = cr2 + ci5;
-      float dr2 = cr2 - ci5;
-      float di5 = ci2 - cr5;
-      float di2 = ci2 + cr5;
-      h0[i]     = c0[i] + tr2 + tr3;
-      h0[i + 1] = c0[i + 1] + ti2 + ti3;
-      h1[i]     = wa1[i] * dr2 - isign * wa1[i + 1] * di2;
-      h1[i + 1] = wa1[i] * di2 + isign * wa1[i + 1] * dr2;
-      h2[i]     = wa2[i] * dr3 - isign * wa2[i + 1] * di3;
-      h2[i + 1] = wa2[i] * di3 + isign * wa2[i + 1] * dr3;
-      h3[i]     = wa3[i] * dr4 - isign * wa3[i + 1] * di4;
-      h3[i + 1] = wa3[i] * di4 + isign * wa3[i + 1] * dr4;
-      h4[i]     = wa4[i] * dr5 - isign * wa4[i + 1] * di5;
-      h4[i + 1] = wa4[i] * di5 + isign * wa4[i + 1] * dr5;
-    }
-  }
+#define DEFINE_PASS5(NAME, ISIGN, CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
+                 float * FFTPACK_RESTRICT ch, \
+                 const float * FFTPACK_RESTRICT wa1, \
+                 const float * FFTPACK_RESTRICT wa2, \
+                 const float * FFTPACK_RESTRICT wa3, \
+                 const float * FFTPACK_RESTRICT wa4) { \
+  static const float tr11 = 0.30901699437494742410229341718281906f; \
+  static const float ti11 = 0.95105651629515357211643933337938214f; \
+  static const float tr12 = -0.80901699437494742410229341718281906f; \
+  static const float ti12 = 0.58778525229247312916870595463907277f; \
+  int i, k; \
+  int t0 = l1 * ido; \
+  int c_step = 5 * ido; \
+  int h_step = ido; \
+  if (ido == 2) { \
+    k = 0; \
+    CFFT_SIMD_PASS5_IDO2(MUL_NEG_I) \
+    for (; k < l1; k++) { \
+      const float *c0 = cc + k * c_step; \
+      const float *c1 = c0 + ido; \
+      const float *c2 = c1 + ido; \
+      const float *c3 = c2 + ido; \
+      const float *c4 = c3 + ido; \
+      float *h0 = ch + k * h_step; \
+      float *h1 = h0 + t0; \
+      float *h2 = h1 + t0; \
+      float *h3 = h2 + t0; \
+      float *h4 = h3 + t0; \
+      float ti5 = c1[1] - c4[1]; \
+      float ti2 = c1[1] + c4[1]; \
+      float ti4 = c2[1] - c3[1]; \
+      float ti3 = c2[1] + c3[1]; \
+      float tr5 = c1[0] - c4[0]; \
+      float tr2 = c1[0] + c4[0]; \
+      float tr4 = c2[0] - c3[0]; \
+      float tr3 = c2[0] + c3[0]; \
+      float cr2 = c0[0] + tr11 * tr2 + tr12 * tr3; \
+      float ci2 = c0[1] + tr11 * ti2 + tr12 * ti3; \
+      float cr3 = c0[0] + tr12 * tr2 + tr11 * tr3; \
+      float ci3 = c0[1] + tr12 * ti2 + tr11 * ti3; \
+      float cr5 = (ISIGN) * (ti11 * tr5 + ti12 * tr4); \
+      float ci5 = (ISIGN) * (ti11 * ti5 + ti12 * ti4); \
+      float cr4 = (ISIGN) * (ti12 * tr5 - ti11 * tr4); \
+      float ci4 = (ISIGN) * (ti12 * ti5 - ti11 * ti4); \
+      h0[0] = c0[0] + tr2 + tr3; \
+      h0[1] = c0[1] + ti2 + ti3; \
+      h1[0] = cr2 - ci5; \
+      h1[1] = ci2 + cr5; \
+      h2[0] = cr3 - ci4; \
+      h2[1] = ci3 + cr4; \
+      h3[0] = cr3 + ci4; \
+      h3[1] = ci3 - cr4; \
+      h4[0] = cr2 + ci5; \
+      h4[1] = ci2 - cr5; \
+    } \
+    return; \
+  } \
+  { \
+    CFFT_SIMD_PASS5_GEN_DECL \
+    for (k = 0; k < l1; k++) { \
+      const float *c0 = cc + k * c_step; \
+      const float *c1 = c0 + ido; \
+      const float *c2 = c1 + ido; \
+      const float *c3 = c2 + ido; \
+      const float *c4 = c3 + ido; \
+      float *h0 = ch + k * h_step; \
+      float *h1 = h0 + t0; \
+      float *h2 = h1 + t0; \
+      float *h3 = h2 + t0; \
+      float *h4 = h3 + t0; \
+      i = 0; \
+      CFFT_SIMD_PASS5_GEN(CMUL, MUL_NEG_I, CMUL8, MUL_NEG_I8) \
+      for (; i < ido; i += 2) { \
+        float ti5 = c1[i + 1] - c4[i + 1]; \
+        float ti2 = c1[i + 1] + c4[i + 1]; \
+        float ti4 = c2[i + 1] - c3[i + 1]; \
+        float ti3 = c2[i + 1] + c3[i + 1]; \
+        float tr5 = c1[i] - c4[i]; \
+        float tr2 = c1[i] + c4[i]; \
+        float tr4 = c2[i] - c3[i]; \
+        float tr3 = c2[i] + c3[i]; \
+        float cr2 = c0[i] + tr11 * tr2 + tr12 * tr3; \
+        float ci2 = c0[i + 1] + tr11 * ti2 + tr12 * ti3; \
+        float cr3 = c0[i] + tr12 * tr2 + tr11 * tr3; \
+        float ci3 = c0[i + 1] + tr12 * ti2 + tr11 * ti3; \
+        float cr5 = (ISIGN) * (ti11 * tr5 + ti12 * tr4); \
+        float ci5 = (ISIGN) * (ti11 * ti5 + ti12 * ti4); \
+        float cr4 = (ISIGN) * (ti12 * tr5 - ti11 * tr4); \
+        float ci4 = (ISIGN) * (ti12 * ti5 - ti11 * ti4); \
+        float dr3 = cr3 - ci4; \
+        float dr4 = cr3 + ci4; \
+        float di3 = ci3 + cr4; \
+        float di4 = ci3 - cr4; \
+        float dr5 = cr2 + ci5; \
+        float dr2 = cr2 - ci5; \
+        float di5 = ci2 - cr5; \
+        float di2 = ci2 + cr5; \
+        h0[i]     = c0[i] + tr2 + tr3; \
+        h0[i + 1] = c0[i + 1] + ti2 + ti3; \
+        h1[i]     = wa1[i] * dr2 - (ISIGN) * wa1[i + 1] * di2; \
+        h1[i + 1] = wa1[i] * di2 + (ISIGN) * wa1[i + 1] * dr2; \
+        h2[i]     = wa2[i] * dr3 - (ISIGN) * wa2[i + 1] * di3; \
+        h2[i + 1] = wa2[i] * di3 + (ISIGN) * wa2[i + 1] * dr3; \
+        h3[i]     = wa3[i] * dr4 - (ISIGN) * wa3[i + 1] * di4; \
+        h3[i + 1] = wa3[i] * di4 + (ISIGN) * wa3[i + 1] * dr4; \
+        h4[i]     = wa4[i] * dr5 - (ISIGN) * wa4[i + 1] * di5; \
+        h4[i + 1] = wa4[i] * di5 + (ISIGN) * wa4[i + 1] * dr5; \
+      } \
+    } \
+  } \
 }
 
-/* CC(ido, ip, l1), CH(ido, l1, ip), C1(ido, l1, ip), C2(idl1, ip),
-   CH2(idl1, ip) */
-static inline void passg(int *nac, int ido, int ip, int l1, int idl1,
-                         float *cc, float *c1, float *c2, float *ch, float *ch2,
-                         const float *wa, float isign) {
-  static const float tpi = 6.28318530717958647692528676655900577f;
+DEFINE_PASS5(pass5_fwd, -1.0f, v4f_cmul_conj, v4f_mul_neg_i_neg,
+             v8f_cmul_conj, v8f_mul_neg_i_neg)
+DEFINE_PASS5(pass5_bwd, +1.0f, v4f_cmul,      v4f_mul_neg_i_pos,
+             v8f_cmul,      v8f_mul_neg_i_pos)
+
+/* CC(ido, ip, l1), CH(ido, l1, ip) */
+static void passg(int * FFTPACK_RESTRICT nac, int ido, int ip, int l1,
+                  int idl1, float * FFTPACK_RESTRICT cc,
+                  float * FFTPACK_RESTRICT ch,
+                  const float * FFTPACK_RESTRICT wa, float isign) {
+  static const double tpi = 6.28318530717958647692528676655900577;
   int idot = ido / 2;
   int ipph = (ip + 1) / 2;
   int i, j, k, l, ik, idij, idj;
-  float arg = isign * tpi / (float)ip;
-  float dcp = cosf(arg);
-  float dsp = sinf(arg);
+  double arg = (double)isign * tpi / (double)ip;
+  double dcp = cos(arg);
+  double dsp = sin(arg);
 
   if (ido >= l1) {
     for (j = 1; j < ipph; j++) {
       int jc = ip - j;
       for (k = 0; k < l1; k++) {
-        for (i = 0; i < ido; i++) {
-          ch[(i + k * ido) + j * idl1] =
-              cc[i + (j + k * ip) * ido] + cc[i + (jc + k * ip) * ido];
-          ch[(i + k * ido) + jc * idl1] =
-              cc[i + (j + k * ip) * ido] - cc[i + (jc + k * ip) * ido];
+        const float *cj  = cc + (j  + k * ip) * ido;
+        const float *cjc = cc + (jc + k * ip) * ido;
+        float *hj  = ch + k * ido + j  * idl1;
+        float *hjc = ch + k * ido + jc * idl1;
+        i = 0;
+#ifdef FFTPACK_HAS_SIMD
+        for (; i <= ido - 4; i += 4) {
+          v4f a = v4f_loadu(cj + i);
+          v4f b = v4f_loadu(cjc + i);
+          v4f_storeu(hj  + i, v4f_add(a, b));
+          v4f_storeu(hjc + i, v4f_sub(a, b));
+        }
+#endif
+        for (; i < ido; i++) {
+          hj[i]  = cj[i] + cjc[i];
+          hjc[i] = cj[i] - cjc[i];
         }
       }
     }
     for (k = 0; k < l1; k++) {
-      for (i = 0; i < ido; i++) {
-        ch[i + k * ido] = cc[i + k * ip * ido];
-      }
+      memcpy(ch + k * ido, cc + k * ip * ido, (size_t)ido * sizeof(float));
     }
   } else {
     for (j = 1; j < ipph; j++) {
@@ -545,43 +942,163 @@ static inline void passg(int *nac, int ido, int ip, int l1, int idl1,
     }
   }
 
-  float ar1 = 1.0f, ai1 = 0.0f;
-  for (l = 1; l < ipph; l++) {
-    int lc = ip - l;
-    float ar1h = dcp * ar1 - dsp * ai1;
-    ai1 = dcp * ai1 + dsp * ar1;
-    ar1 = ar1h;
-    for (ik = 0; ik < idl1; ik++) {
-      c2[ik + l * idl1]  = ch2[ik] + ar1 * ch2[ik + idl1];
-      c2[ik + lc * idl1] = ai1 * ch2[ik + (ip - 1) * idl1];
+  double ar1 = 1.0, ai1 = 0.0;
+  const float *ch_1    = ch + idl1;
+  const float *ch_last = ch + (ip - 1) * idl1;
+  if (idl1 == 2) {
+    float h0_0 = ch[0], h0_1 = ch[1];
+    float h1_0 = ch_1[0], h1_1 = ch_1[1];
+    float hl_0 = ch_last[0], hl_1 = ch_last[1];
+    for (l = 1; l < ipph; l++) {
+      int lc = ip - l;
+      double ar1h = dcp * ar1 - dsp * ai1;
+      ai1 = dcp * ai1 + dsp * ar1;
+      ar1 = ar1h;
+
+      float far1 = (float)ar1, fai1 = (float)ai1;
+      float s0 = h0_0 + far1 * h1_0;
+      float s1 = h0_1 + far1 * h1_1;
+      float t0 = fai1 * hl_0;
+      float t1 = fai1 * hl_1;
+
+      double dc2 = ar1, ds2 = ai1;
+      double ar2 = ar1, ai2 = ai1;
+      for (j = 2; j < ipph; j++) {
+        int jc = ip - j;
+        double ar2h = dc2 * ar2 - ds2 * ai2;
+        ai2 = dc2 * ai2 + ds2 * ar2;
+        ar2 = ar2h;
+        float far2 = (float)ar2, fai2 = (float)ai2;
+        const float *ch_j  = ch + j  * 2;
+        const float *ch_jc = ch + jc * 2;
+        s0 += far2 * ch_j[0];
+        s1 += far2 * ch_j[1];
+        t0 += fai2 * ch_jc[0];
+        t1 += fai2 * ch_jc[1];
+      }
+      cc[l  * 2]     = s0;
+      cc[l  * 2 + 1] = s1;
+      cc[lc * 2]     = t0;
+      cc[lc * 2 + 1] = t1;
     }
-    float dc2 = ar1, ds2 = ai1;
-    float ar2 = ar1, ai2 = ai1;
-    for (j = 2; j < ipph; j++) {
-      int jc = ip - j;
-      float ar2h = dc2 * ar2 - ds2 * ai2;
-      ai2 = dc2 * ai2 + ds2 * ar2;
-      ar2 = ar2h;
-      for (ik = 0; ik < idl1; ik++) {
-        c2[ik + l * idl1]  += ar2 * ch2[ik + j * idl1];
-        c2[ik + lc * idl1] += ai2 * ch2[ik + jc * idl1];
+  } else {
+    for (l = 1; l < ipph; l++) {
+      int lc = ip - l;
+      double ar1h = dcp * ar1 - dsp * ai1;
+      ai1 = dcp * ai1 + dsp * ar1;
+      ar1 = ar1h;
+
+      float far1 = (float)ar1;
+      float fai1 = (float)ai1;
+      float *c2_l  = cc + l  * idl1;
+      float *c2_lc = cc + lc * idl1;
+      ik = 0;
+#ifdef FFTPACK_HAS_AVX
+      {
+        v8f var1_8 = v8f_set1(far1);
+        v8f vai1_8 = v8f_set1(fai1);
+        for (; ik <= idl1 - 8; ik += 8) {
+          v8f_storeu(c2_l + ik,
+              v8f_fmadd(var1_8, v8f_loadu(ch_1 + ik), v8f_loadu(ch + ik)));
+          v8f_storeu(c2_lc + ik, v8f_mul(vai1_8, v8f_loadu(ch_last + ik)));
+        }
+      }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+      {
+        v4f var1 = v4f_set1(far1);
+        v4f vai1 = v4f_set1(fai1);
+        for (; ik <= idl1 - 4; ik += 4) {
+          v4f_storeu(c2_l + ik,
+              v4f_fmadd(var1, v4f_loadu(ch_1 + ik), v4f_loadu(ch + ik)));
+          v4f_storeu(c2_lc + ik, v4f_mul(vai1, v4f_loadu(ch_last + ik)));
+        }
+      }
+#endif
+      for (; ik < idl1; ik++) {
+        c2_l[ik]  = ch[ik] + far1 * ch_1[ik];
+        c2_lc[ik] = fai1 * ch_last[ik];
+      }
+
+      double dc2 = ar1, ds2 = ai1;
+      double ar2 = ar1, ai2 = ai1;
+      for (j = 2; j < ipph; j++) {
+        int jc = ip - j;
+        double ar2h = dc2 * ar2 - ds2 * ai2;
+        ai2 = dc2 * ai2 + ds2 * ar2;
+        ar2 = ar2h;
+
+        float far2 = (float)ar2;
+        float fai2 = (float)ai2;
+        const float *ch_j  = ch + j  * idl1;
+        const float *ch_jc = ch + jc * idl1;
+        ik = 0;
+#ifdef FFTPACK_HAS_AVX
+        {
+          v8f var2_8 = v8f_set1(far2);
+          v8f vai2_8 = v8f_set1(fai2);
+          for (; ik <= idl1 - 8; ik += 8) {
+            v8f_storeu(c2_l + ik,
+                v8f_fmadd(var2_8, v8f_loadu(ch_j + ik), v8f_loadu(c2_l + ik)));
+            v8f_storeu(c2_lc + ik,
+                v8f_fmadd(vai2_8, v8f_loadu(ch_jc + ik),
+                          v8f_loadu(c2_lc + ik)));
+          }
+        }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+        {
+          v4f var2 = v4f_set1(far2);
+          v4f vai2 = v4f_set1(fai2);
+          for (; ik <= idl1 - 4; ik += 4) {
+            v4f_storeu(c2_l + ik,
+                v4f_fmadd(var2, v4f_loadu(ch_j + ik), v4f_loadu(c2_l + ik)));
+            v4f_storeu(c2_lc + ik,
+                v4f_fmadd(vai2, v4f_loadu(ch_jc + ik), v4f_loadu(c2_lc + ik)));
+          }
+        }
+#endif
+        for (; ik < idl1; ik++) {
+          c2_l[ik]  += far2 * ch_j[ik];
+          c2_lc[ik] += fai2 * ch_jc[ik];
+        }
       }
     }
   }
 
   for (j = 1; j < ipph; j++) {
-    for (ik = 0; ik < idl1; ik++) {
-      ch2[ik] += ch2[ik + j * idl1];
+    const float *ch_j = ch + j * idl1;
+    ik = 0;
+#ifdef FFTPACK_HAS_SIMD
+    for (; ik <= idl1 - 4; ik += 4) {
+      v4f_storeu(ch + ik, v4f_add(v4f_loadu(ch + ik), v4f_loadu(ch_j + ik)));
+    }
+#endif
+    for (; ik < idl1; ik++) {
+      ch[ik] += ch_j[ik];
     }
   }
 
   for (j = 1; j < ipph; j++) {
     int jc = ip - j;
-    for (ik = 1; ik < idl1; ik += 2) {
-      ch2[ik - 1 + j * idl1]  = c2[ik - 1 + j * idl1] - c2[ik + jc * idl1];
-      ch2[ik - 1 + jc * idl1] = c2[ik - 1 + j * idl1] + c2[ik + jc * idl1];
-      ch2[ik + j * idl1]      = c2[ik + j * idl1] + c2[ik - 1 + jc * idl1];
-      ch2[ik + jc * idl1]     = c2[ik + j * idl1] - c2[ik - 1 + jc * idl1];
+    const float *c2_j  = cc + j  * idl1;
+    const float *c2_jc = cc + jc * idl1;
+    float *ch_j  = ch + j  * idl1;
+    float *ch_jc = ch + jc * idl1;
+    ik = 0;
+#ifdef FFTPACK_HAS_SIMD
+    for (; ik <= idl1 - 4; ik += 4) {
+      v4f vj  = v4f_loadu(c2_j  + ik);
+      v4f vjc = v4f_mul_neg_i_pos(v4f_loadu(c2_jc + ik));
+      v4f_storeu(ch_j  + ik, v4f_add(vj, vjc));
+      v4f_storeu(ch_jc + ik, v4f_sub(vj, vjc));
+    }
+#endif
+    for (; ik < idl1; ik += 2) {
+      ch_j[ik]      = c2_j[ik]     - c2_jc[ik + 1];
+      ch_jc[ik]     = c2_j[ik]     + c2_jc[ik + 1];
+      ch_j[ik + 1]  = c2_j[ik + 1] + c2_jc[ik];
+      ch_jc[ik + 1] = c2_j[ik + 1] - c2_jc[ik];
     }
   }
 
@@ -590,13 +1107,11 @@ static inline void passg(int *nac, int ido, int ip, int l1, int idl1,
     return;
   *nac = 0;
 
-  for (ik = 0; ik < idl1; ik++) {
-    c2[ik] = ch2[ik];
-  }
+  memcpy(cc, ch, (size_t)idl1 * sizeof(float));
   for (j = 1; j < ip; j++) {
     for (k = 0; k < l1; k++) {
-      c1[(k * ido) + j * idl1]     = ch[(k * ido) + j * idl1];
-      c1[1 + (k * ido) + j * idl1] = ch[1 + (k * ido) + j * idl1];
+      cc[(k * ido) + j * idl1]     = ch[(k * ido) + j * idl1];
+      cc[1 + (k * ido) + j * idl1] = ch[1 + (k * ido) + j * idl1];
     }
   }
 
@@ -606,30 +1121,43 @@ static inline void passg(int *nac, int ido, int ip, int l1, int idl1,
       idij += 2;
       for (i = 3; i < ido; i += 2) {
         idij += 2;
+        float wr = wa[idij - 2];
+        float wi = isign * wa[idij - 1];
         for (k = 0; k < l1; k++) {
-          c1[i - 1 + (k * ido) + j * idl1] =
-              wa[idij - 2] * ch[i - 1 + (k * ido) + j * idl1] -
-              isign * wa[idij - 1] * ch[i + (k * ido) + j * idl1];
-          c1[i + (k * ido) + j * idl1] =
-              wa[idij - 2] * ch[i + (k * ido) + j * idl1] +
-              isign * wa[idij - 1] * ch[i - 1 + (k * ido) + j * idl1];
+          int off = i - 1 + (k * ido) + j * idl1;
+          cc[off]     = wr * ch[off] - wi * ch[off + 1];
+          cc[off + 1] = wr * ch[off + 1] + wi * ch[off];
         }
       }
     }
   } else {
-    idj = 2 - ido;
+#ifdef FFTPACK_HAS_SIMD
+    int is_fwd = (isign < 0.0f);
+#endif
+    idj = 0;
     for (j = 1; j < ip; j++) {
+      const float *waj = wa + idj;
       idj += ido;
       for (k = 0; k < l1; k++) {
-        idij = idj;
-        for (i = 3; i < ido; i += 2) {
-          idij += 2;
-          c1[i - 1 + (k * ido) + j * idl1] =
-              wa[idij - 2] * ch[i - 1 + (k * ido) + j * idl1] -
-              isign * wa[idij - 1] * ch[i + (k * ido) + j * idl1];
-          c1[i + (k * ido) + j * idl1] =
-              wa[idij - 2] * ch[i + (k * ido) + j * idl1] +
-              isign * wa[idij - 1] * ch[i - 1 + (k * ido) + j * idl1];
+        const float *hp = ch + (k * ido) + j * idl1;
+        float *cp = cc + (k * ido) + j * idl1;
+        i = 2;
+#ifdef FFTPACK_HAS_SIMD
+        if (is_fwd) {
+          for (; i <= ido - 4; i += 4) {
+            v4f_storeu(cp + i, v4f_cmul_conj(v4f_loadu(hp + i),
+                                             v4f_loadu(waj + i)));
+          }
+        } else {
+          for (; i <= ido - 4; i += 4) {
+            v4f_storeu(cp + i, v4f_cmul(v4f_loadu(hp + i),
+                                        v4f_loadu(waj + i)));
+          }
+        }
+#endif
+        for (; i < ido; i += 2) {
+          cp[i]     = waj[i] * hp[i] - isign * waj[i + 1] * hp[i + 1];
+          cp[i + 1] = waj[i] * hp[i + 1] + isign * waj[i + 1] * hp[i];
         }
       }
     }
@@ -639,40 +1167,105 @@ static inline void passg(int *nac, int ido, int ip, int l1, int idl1,
 #ifndef FFTPACK_NO_BLUESTEIN
 /* O(ip log ip) Bluestein replacement for passg when
    ip >= BLUESTEIN_MIN_PRIME */
-static inline void passg_bluestein(int *nac, int ido, int ip, int l1, int idl1,
-                                   const float *cc, float *ch,
-                                   const float *wa_stage, const float *chirp,
-                                   const float *kernel_fft, float *blue_scratch,
-                                   float *wa_m, const int *ifac_m,
-                                   float isign) {
+static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
+                            int l1, int idl1,
+                            const float * FFTPACK_RESTRICT cc,
+                            float * FFTPACK_RESTRICT ch,
+                            const float * FFTPACK_RESTRICT wa_stage,
+                            const float * FFTPACK_RESTRICT chirp,
+                            const float * FFTPACK_RESTRICT kernel_fft,
+                            float * FFTPACK_RESTRICT blue_scratch,
+                            float * FFTPACK_RESTRICT wa_m,
+                            const int * FFTPACK_RESTRICT ifac_m,
+                            float isign) {
+  int i, j, k;
   int idot = ido / 2;
   int m = ifac_m[0];
+#ifdef FFTPACK_HAS_SIMD
+  int is_fwd = (isign < 0.0f);
+#endif
 
-  float *a_buf    = blue_scratch;
-  float *inner_ch = blue_scratch + 2 * m;
-  float inv_m     = 1.0f / (float)m;
+  float * FFTPACK_RESTRICT a_buf = blue_scratch;
+  float * FFTPACK_RESTRICT inner_ch = blue_scratch + 2 * m;
 
-  for (int k = 0; k < l1; k++) {
-    for (int i = 0; i < idot; i++) {
-      int idx_re = 2 * i;
-
-      for (int j = 0; j < ip; j++) {
-        const float *c_in = cc + idx_re + (j + k * ip) * ido;
-        float xr = c_in[0];
-        float xi = c_in[1];
+  if (ido == 2) {
+    for (k = 0; k < l1; k++) {
+      const float *c_row = cc + k * ip * 2;
+      j = 0;
+#ifdef FFTPACK_HAS_SIMD
+      if (is_fwd) {
+#ifdef FFTPACK_HAS_AVX
+        for (; j <= ip - 4; j += 4) {
+          int idx = 2 * j;
+          v8f_storeu(a_buf + idx,
+              v8f_cmul(v8f_loadu(c_row + idx), v8f_loadu(chirp + idx)));
+        }
+#endif
+        for (; j <= ip - 2; j += 2) {
+          int idx = 2 * j;
+          v4f_storeu(a_buf + idx,
+              v4f_cmul(v4f_loadu(c_row + idx), v4f_loadu(chirp + idx)));
+        }
+      } else {
+#ifdef FFTPACK_HAS_AVX
+        for (; j <= ip - 4; j += 4) {
+          int idx = 2 * j;
+          v8f_storeu(a_buf + idx,
+              v8f_cmul_conj(v8f_loadu(c_row + idx), v8f_loadu(chirp + idx)));
+        }
+#endif
+        for (; j <= ip - 2; j += 2) {
+          int idx = 2 * j;
+          v4f_storeu(a_buf + idx,
+              v4f_cmul_conj(v4f_loadu(c_row + idx), v4f_loadu(chirp + idx)));
+        }
+      }
+#endif
+      for (; j < ip; j++) {
+        float xr = c_row[2 * j];
+        float xi = c_row[2 * j + 1];
         float wr = chirp[2 * j];
         float wi = -isign * chirp[2 * j + 1];
         a_buf[2 * j]     = xr * wr - xi * wi;
         a_buf[2 * j + 1] = xr * wi + xi * wr;
       }
-      for (int j = ip; j < m; j++) {
-        a_buf[2 * j]     = 0.0f;
-        a_buf[2 * j + 1] = 0.0f;
-      }
+      memset(a_buf + 2 * ip, 0, (size_t)(2 * (m - ip)) * sizeof(float));
 
       cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
 
-      for (int j = 0; j < m; j++) {
+      j = 0;
+#ifdef FFTPACK_HAS_SIMD
+      if (is_fwd) {
+#ifdef FFTPACK_HAS_AVX
+        for (; j <= m - 4; j += 4) {
+          int idx = 2 * j;
+          v8f_storeu(a_buf + idx,
+              v8f_cmul(v8f_loadu(a_buf + idx), v8f_loadu(kernel_fft + idx)));
+        }
+#endif
+        for (; j <= m - 2; j += 2) {
+          int idx = 2 * j;
+          v4f_storeu(a_buf + idx,
+              v4f_cmul(v4f_loadu(a_buf + idx), v4f_loadu(kernel_fft + idx)));
+        }
+      } else {
+#ifdef FFTPACK_HAS_AVX
+        for (; j <= m - 4; j += 4) {
+          int idx = 2 * j;
+          v8f_storeu(a_buf + idx,
+              v8f_cmul_conj(v8f_loadu(a_buf + idx),
+                            v8f_loadu(kernel_fft + idx)));
+        }
+#endif
+        for (; j <= m - 2; j += 2) {
+          int idx = 2 * j;
+          v4f_storeu(a_buf + idx,
+              v4f_cmul_conj(v4f_loadu(a_buf + idx),
+                            v4f_loadu(kernel_fft + idx)));
+        }
+      }
+#endif
+      for (; j < m; j++) {
         float ar = a_buf[2 * j];
         float ai = a_buf[2 * j + 1];
         float br = kernel_fft[2 * j];
@@ -683,25 +1276,144 @@ static inline void passg_bluestein(int *nac, int ido, int ip, int l1, int idl1,
 
       cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
 
-      for (int j = 0; j < ip; j++) {
-        float ar = a_buf[2 * j] * inv_m;
-        float ai = a_buf[2 * j + 1] * inv_m;
+      if (l1 == 1) {
+        j = 0;
+#ifdef FFTPACK_HAS_SIMD
+        if (is_fwd) {
+#ifdef FFTPACK_HAS_AVX
+          for (; j <= ip - 4; j += 4) {
+            int idx = 2 * j;
+            v8f_storeu(ch + idx,
+                v8f_cmul(v8f_loadu(a_buf + idx), v8f_loadu(chirp + idx)));
+          }
+#endif
+          for (; j <= ip - 2; j += 2) {
+            int idx = 2 * j;
+            v4f_storeu(ch + idx,
+                v4f_cmul(v4f_loadu(a_buf + idx), v4f_loadu(chirp + idx)));
+          }
+        } else {
+#ifdef FFTPACK_HAS_AVX
+          for (; j <= ip - 4; j += 4) {
+            int idx = 2 * j;
+            v8f_storeu(ch + idx,
+                v8f_cmul_conj(v8f_loadu(a_buf + idx), v8f_loadu(chirp + idx)));
+          }
+#endif
+          for (; j <= ip - 2; j += 2) {
+            int idx = 2 * j;
+            v4f_storeu(ch + idx,
+                v4f_cmul_conj(v4f_loadu(a_buf + idx), v4f_loadu(chirp + idx)));
+          }
+        }
+#endif
+        for (; j < ip; j++) {
+          float ar = a_buf[2 * j];
+          float ai = a_buf[2 * j + 1];
+          float wr = chirp[2 * j];
+          float wi = -isign * chirp[2 * j + 1];
+          ch[2 * j]     = ar * wr - ai * wi;
+          ch[2 * j + 1] = ar * wi + ai * wr;
+        }
+      } else {
+        for (j = 0; j < ip; j++) {
+          float ar = a_buf[2 * j];
+          float ai = a_buf[2 * j + 1];
+          float wr = chirp[2 * j];
+          float wi = -isign * chirp[2 * j + 1];
+          float *h_out = ch + 2 * k + j * idl1;
+          h_out[0] = ar * wr - ai * wi;
+          h_out[1] = ar * wi + ai * wr;
+        }
+      }
+    }
+    *nac = 1;
+    return;
+  }
+
+  for (k = 0; k < l1; k++) {
+    for (i = 0; i < idot; i++) {
+      int idx_re = 2 * i;
+
+      for (j = 0; j < ip; j++) {
+        const float *c_in = cc + idx_re + (j + k * ip) * ido;
+        float xr = c_in[0];
+        float xi = c_in[1];
+        float wr = chirp[2 * j];
+        float wi = -isign * chirp[2 * j + 1];
+        a_buf[2 * j]     = xr * wr - xi * wi;
+        a_buf[2 * j + 1] = xr * wi + xi * wr;
+      }
+      memset(a_buf + 2 * ip, 0, (size_t)(2 * (m - ip)) * sizeof(float));
+
+      cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
+
+      j = 0;
+#ifdef FFTPACK_HAS_SIMD
+      if (is_fwd) {
+#ifdef FFTPACK_HAS_AVX
+        for (; j <= m - 4; j += 4) {
+          int idx = 2 * j;
+          v8f_storeu(a_buf + idx,
+              v8f_cmul(v8f_loadu(a_buf + idx), v8f_loadu(kernel_fft + idx)));
+        }
+#endif
+        for (; j <= m - 2; j += 2) {
+          int idx = 2 * j;
+          v4f_storeu(a_buf + idx,
+              v4f_cmul(v4f_loadu(a_buf + idx), v4f_loadu(kernel_fft + idx)));
+        }
+      } else {
+#ifdef FFTPACK_HAS_AVX
+        for (; j <= m - 4; j += 4) {
+          int idx = 2 * j;
+          v8f_storeu(a_buf + idx,
+              v8f_cmul_conj(v8f_loadu(a_buf + idx),
+                            v8f_loadu(kernel_fft + idx)));
+        }
+#endif
+        for (; j <= m - 2; j += 2) {
+          int idx = 2 * j;
+          v4f_storeu(a_buf + idx,
+              v4f_cmul_conj(v4f_loadu(a_buf + idx),
+                            v4f_loadu(kernel_fft + idx)));
+        }
+      }
+#endif
+      for (; j < m; j++) {
+        float ar = a_buf[2 * j];
+        float ai = a_buf[2 * j + 1];
+        float br = kernel_fft[2 * j];
+        float bi = -isign * kernel_fft[2 * j + 1];
+        a_buf[2 * j]     = ar * br - ai * bi;
+        a_buf[2 * j + 1] = ar * bi + ai * br;
+      }
+
+      cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
+
+      {
+        float ar = a_buf[0];
+        float ai = a_buf[1];
+        float wr = chirp[0];
+        float wi = -isign * chirp[1];
+        float *h_out = ch + idx_re + (k * ido);
+        h_out[0] = ar * wr - ai * wi;
+        h_out[1] = ar * wi + ai * wr;
+      }
+      for (j = 1; j < ip; j++) {
+        float ar = a_buf[2 * j];
+        float ai = a_buf[2 * j + 1];
         float wr = chirp[2 * j];
         float wi = -isign * chirp[2 * j + 1];
         float dr = ar * wr - ai * wi;
         float di = ar * wi + ai * wr;
 
+        int tw_idx = (j - 1) * ido + idx_re;
+        float tr = wa_stage[tw_idx];
+        float ti = wa_stage[tw_idx + 1];
         float *h_out = ch + idx_re + (k * ido) + j * idl1;
-        if (j == 0 || ido == 2) {
-          h_out[0] = dr;
-          h_out[1] = di;
-        } else {
-          int tw_idx = (j - 1) * ido + idx_re;
-          float tr = wa_stage[tw_idx];
-          float ti = wa_stage[tw_idx + 1];
-          h_out[0] = tr * dr - isign * ti * di;
-          h_out[1] = tr * di + isign * ti * dr;
-        }
+        h_out[0] = tr * dr - isign * ti * di;
+        h_out[1] = tr * di + isign * ti * dr;
       }
     }
   }
@@ -710,13 +1422,14 @@ static inline void passg_bluestein(int *nac, int ido, int ip, int l1, int idl1,
 }
 #endif
 
-static inline void cfftf1(int n, float *c, float *ch, float *wa,
-                          const int *ifac, float isign) {
+static void cfftf1(int n, float *c, float *ch, float *wa,
+                   const int *ifac, float isign) {
   int nf = ifac[1];
   int na = 0;
   int l1 = 1;
   int iw = 1;
-  int i, k1, l2, ip, ido, idot, idl1, ix2, ix3, ix4, nac;
+  int is_fwd = (isign < 0.0f);
+  int k1, l2, ip, ido, idot, idl1, ix2, ix3, ix4, nac;
 
 #ifndef FFTPACK_NO_BLUESTEIN
   int p_max = bluestein_max_prime(ifac);
@@ -744,27 +1457,48 @@ static inline void cfftf1(int n, float *c, float *ch, float *wa,
     case 4:
       ix2 = iw + idot;
       ix3 = ix2 + idot;
-      if (na != 0)
-        pass4(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1, isign);
-      else
-        pass4(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1, isign);
+      if (is_fwd) {
+        if (na != 0)
+          pass4_fwd(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1);
+        else
+          pass4_fwd(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1);
+      } else {
+        if (na != 0)
+          pass4_bwd(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1);
+        else
+          pass4_bwd(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1);
+      }
       na = 1 - na;
       break;
 
     case 2:
-      if (na != 0)
-        pass2(idot, l1, ch, c, wa + iw - 1, isign);
-      else
-        pass2(idot, l1, c, ch, wa + iw - 1, isign);
+      if (is_fwd) {
+        if (na != 0)
+          pass2_fwd(idot, l1, ch, c, wa + iw - 1);
+        else
+          pass2_fwd(idot, l1, c, ch, wa + iw - 1);
+      } else {
+        if (na != 0)
+          pass2_bwd(idot, l1, ch, c, wa + iw - 1);
+        else
+          pass2_bwd(idot, l1, c, ch, wa + iw - 1);
+      }
       na = 1 - na;
       break;
 
     case 3:
       ix2 = iw + idot;
-      if (na != 0)
-        pass3(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1, isign);
-      else
-        pass3(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1, isign);
+      if (is_fwd) {
+        if (na != 0)
+          pass3_fwd(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1);
+        else
+          pass3_fwd(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1);
+      } else {
+        if (na != 0)
+          pass3_bwd(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1);
+        else
+          pass3_bwd(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1);
+      }
       na = 1 - na;
       break;
 
@@ -772,12 +1506,21 @@ static inline void cfftf1(int n, float *c, float *ch, float *wa,
       ix2 = iw + idot;
       ix3 = ix2 + idot;
       ix4 = ix3 + idot;
-      if (na != 0)
-        pass5(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1,
-              wa + ix4 - 1, isign);
-      else
-        pass5(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1,
-              wa + ix4 - 1, isign);
+      if (is_fwd) {
+        if (na != 0)
+          pass5_fwd(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1,
+                    wa + ix4 - 1);
+        else
+          pass5_fwd(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1,
+                    wa + ix4 - 1);
+      } else {
+        if (na != 0)
+          pass5_bwd(idot, l1, ch, c, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1,
+                    wa + ix4 - 1);
+        else
+          pass5_bwd(idot, l1, c, ch, wa + iw - 1, wa + ix2 - 1, wa + ix3 - 1,
+                    wa + ix4 - 1);
+      }
       na = 1 - na;
       break;
 
@@ -806,9 +1549,9 @@ static inline void cfftf1(int n, float *c, float *ch, float *wa,
       } else {
 #endif
         if (na != 0)
-          passg(&nac, idot, ip, l1, idl1, ch, ch, ch, c, c, wa + iw - 1, isign);
+          passg(&nac, idot, ip, l1, idl1, ch, c, wa + iw - 1, isign);
         else
-          passg(&nac, idot, ip, l1, idl1, c, c, c, ch, ch, wa + iw - 1, isign);
+          passg(&nac, idot, ip, l1, idl1, c, ch, wa + iw - 1, isign);
         if (nac != 0)
           na = 1 - na;
 #ifndef FFTPACK_NO_BLUESTEIN
@@ -824,8 +1567,7 @@ static inline void cfftf1(int n, float *c, float *ch, float *wa,
   if (na == 0)
     return;
 
-  for (i = 0; i < 2 * n; i++)
-    c[i] = ch[i];
+  memcpy(c, ch, (size_t)(2 * n) * sizeof(float));
 }
 
 FFTPACK_API void fftpack_cfftf(int n, float *c, float *wsave, int *ifac) {
@@ -847,7 +1589,10 @@ FFTPACK_API void fftpack_cfftb(int n, float *c, float *wsave, int *ifac) {
  * reading/writing r[0..n-1] directly and using wsave[0..2*n-1] as the complex
  * scratch buffer.
  */
-void fftpack_cfftf_real_prime(int n, float *r, float *wsave, const int *ifac) {
+void fftpack_cfftf_real_prime(int n, float * FFTPACK_RESTRICT r,
+                              float * FFTPACK_RESTRICT wsave,
+                              const int * FFTPACK_RESTRICT ifac) {
+  int j, k;
   const int *ifac_m       = FFTPACK_IFAC_SUB(ifac, 1);
   int m                   = ifac_m[0];
   float *blue_scratch     = wsave + 4 * n;
@@ -858,22 +1603,52 @@ void fftpack_cfftf_real_prime(int n, float *r, float *wsave, const int *ifac) {
 
   float *a_buf    = blue_scratch;
   float *inner_ch = blue_scratch + 2 * m;
-  float inv_m     = 1.0f / (float)m;
 
   /* 1. Pre-multiply real input r[j] by chirp[j] directly into a_buf */
-  for (int j = 0; j < n; j++) {
+  j = 0;
+#ifdef FFTPACK_HAS_AVX
+  for (; j <= n - 8; j += 8) {
+    v8f r0, r1;
+    v8f_dup_pairs(v8f_loadu(r + j), &r0, &r1);
+    v8f_storeu(a_buf + 2 * j,     v8f_mul(r0, v8f_loadu(chirp + 2 * j)));
+    v8f_storeu(a_buf + 2 * j + 8, v8f_mul(r1, v8f_loadu(chirp + 2 * j + 8)));
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  for (; j <= n - 4; j += 4) {
+    v4f vr = v4f_loadu(r + j);
+    v4f_storeu(a_buf + 2 * j,
+        v4f_mul(v4f_dup_lo(vr), v4f_loadu(chirp + 2 * j)));
+    v4f_storeu(a_buf + 2 * j + 4,
+        v4f_mul(v4f_dup_hi(vr), v4f_loadu(chirp + 2 * j + 4)));
+  }
+#endif
+  for (; j < n; j++) {
     float xr = r[j];
     a_buf[2 * j]     = xr * chirp[2 * j];
     a_buf[2 * j + 1] = xr * chirp[2 * j + 1];
   }
-  for (int j = n; j < m; j++) {
-    a_buf[2 * j]     = 0.0f;
-    a_buf[2 * j + 1] = 0.0f;
-  }
+  memset(a_buf + 2 * n, 0, (size_t)(2 * (m - n)) * sizeof(float));
 
-  /* 2. Forward length-m FFT, pointwise kernel multiply, inverse length-m FFT */
+  /* 2. Forward length-m FFT, pointwise kernel multiply (includes 1/m),
+     inverse length-m FFT */
   cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
-  for (int j = 0; j < m; j++) {
+  j = 0;
+#ifdef FFTPACK_HAS_AVX
+  for (; j <= m - 4; j += 4) {
+    int idx = 2 * j;
+    v8f_storeu(a_buf + idx,
+        v8f_cmul(v8f_loadu(a_buf + idx), v8f_loadu(kernel_fft + idx)));
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  for (; j <= m - 2; j += 2) {
+    int idx = 2 * j;
+    v4f_storeu(a_buf + idx,
+        v4f_cmul(v4f_loadu(a_buf + idx), v4f_loadu(kernel_fft + idx)));
+  }
+#endif
+  for (; j < m; j++) {
     float ar = a_buf[2 * j];
     float ai = a_buf[2 * j + 1];
     float br = kernel_fft[2 * j];
@@ -885,11 +1660,24 @@ void fftpack_cfftf_real_prime(int n, float *r, float *wsave, const int *ifac) {
 
   /* 3. Post-multiply by chirp and pack directly into FFTPACK half-complex
      r[0..n-1] */
-  r[0] = (a_buf[0] * chirp[0] - a_buf[1] * chirp[1]) * inv_m;
+  r[0] = a_buf[0] * chirp[0] - a_buf[1] * chirp[1];
   int half = (n - 1) / 2;
-  for (int k = 1; k <= half; k++) {
-    float ar = a_buf[2 * k] * inv_m;
-    float ai = a_buf[2 * k + 1] * inv_m;
+  k = 1;
+#ifdef FFTPACK_HAS_AVX
+  for (; k <= half - 3; k += 4) {
+    v8f_storeu(r + 2 * k - 1,
+        v8f_cmul(v8f_loadu(a_buf + 2 * k), v8f_loadu(chirp + 2 * k)));
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  for (; k <= half - 1; k += 2) {
+    v4f_storeu(r + 2 * k - 1,
+        v4f_cmul(v4f_loadu(a_buf + 2 * k), v4f_loadu(chirp + 2 * k)));
+  }
+#endif
+  for (; k <= half; k++) {
+    float ar = a_buf[2 * k];
+    float ai = a_buf[2 * k + 1];
     float wr = chirp[2 * k];
     float wi = chirp[2 * k + 1];
     r[2 * k - 1] = ar * wr - ai * wi;
@@ -897,7 +1685,10 @@ void fftpack_cfftf_real_prime(int n, float *r, float *wsave, const int *ifac) {
   }
 }
 
-void fftpack_cfftb_real_prime(int n, float *r, float *wsave, const int *ifac) {
+void fftpack_cfftb_real_prime(int n, float * FFTPACK_RESTRICT r,
+                              float * FFTPACK_RESTRICT wsave,
+                              const int * FFTPACK_RESTRICT ifac) {
+  int j, k;
   const int *ifac_m       = FFTPACK_IFAC_SUB(ifac, 1);
   int m                   = ifac_m[0];
   float *blue_scratch     = wsave + 4 * n;
@@ -908,14 +1699,36 @@ void fftpack_cfftb_real_prime(int n, float *r, float *wsave, const int *ifac) {
 
   float *a_buf    = blue_scratch;
   float *inner_ch = blue_scratch + 2 * m;
-  float inv_m     = 1.0f / (float)m;
 
   /* 1. Unpack Hermitian half-complex r[0..n-1] and pre-multiply by conj(chirp)
      into a_buf */
   a_buf[0] = r[0] * chirp[0];
   a_buf[1] = -r[0] * chirp[1];
   int half = (n - 1) / 2;
-  for (int k = 1; k <= half; k++) {
+  k = 1;
+#ifdef FFTPACK_HAS_AVX
+  for (; k <= half - 3; k += 4) {
+    v8f vr = v8f_loadu(r + 2 * k - 1);
+    v8f_storeu(a_buf + 2 * k, v8f_cmul_conj(vr, v8f_loadu(chirp + 2 * k)));
+
+    int kc_base = n - k - 3;
+    v8f vrc = v8f_rev_pairs(v8f_conj(vr));
+    v8f_storeu(a_buf + 2 * kc_base,
+        v8f_cmul_conj(vrc, v8f_loadu(chirp + 2 * kc_base)));
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  for (; k <= half - 1; k += 2) {
+    v4f vr = v4f_loadu(r + 2 * k - 1);
+    v4f_storeu(a_buf + 2 * k, v4f_cmul_conj(vr, v4f_loadu(chirp + 2 * k)));
+
+    int kc_base = n - k - 1;
+    v4f vrc = v4f_swap_pairs(v4f_conj(vr));
+    v4f_storeu(a_buf + 2 * kc_base,
+        v4f_cmul_conj(vrc, v4f_loadu(chirp + 2 * kc_base)));
+  }
+#endif
+  for (; k <= half; k++) {
     float re = r[2 * k - 1];
     float im = r[2 * k];
 
@@ -932,15 +1745,27 @@ void fftpack_cfftb_real_prime(int n, float *r, float *wsave, const int *ifac) {
     a_buf[2 * kc]     = re * wr2 + im * wi2;
     a_buf[2 * kc + 1] = re * wi2 - im * wr2;
   }
-  for (int j = n; j < m; j++) {
-    a_buf[2 * j]     = 0.0f;
-    a_buf[2 * j + 1] = 0.0f;
-  }
+  memset(a_buf + 2 * n, 0, (size_t)(2 * (m - n)) * sizeof(float));
 
-  /* 2. Forward length-m FFT, pointwise conjugate kernel multiply, inverse
-     length-m FFT */
+  /* 2. Forward length-m FFT, pointwise conjugate kernel multiply
+     (includes 1/m), inverse length-m FFT */
   cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
-  for (int j = 0; j < m; j++) {
+  j = 0;
+#ifdef FFTPACK_HAS_AVX
+  for (; j <= m - 4; j += 4) {
+    int idx = 2 * j;
+    v8f_storeu(a_buf + idx,
+        v8f_cmul_conj(v8f_loadu(a_buf + idx), v8f_loadu(kernel_fft + idx)));
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  for (; j <= m - 2; j += 2) {
+    int idx = 2 * j;
+    v4f_storeu(a_buf + idx,
+        v4f_cmul_conj(v4f_loadu(a_buf + idx), v4f_loadu(kernel_fft + idx)));
+  }
+#endif
+  for (; j < m; j++) {
     float ar = a_buf[2 * j];
     float ai = a_buf[2 * j + 1];
     float br = kernel_fft[2 * j];
@@ -952,12 +1777,29 @@ void fftpack_cfftb_real_prime(int n, float *r, float *wsave, const int *ifac) {
 
   /* 3. Post-multiply by conj(chirp) and write real outputs directly into
      r[0..n-1] */
-  for (int j = 0; j < n; j++) {
-    float ar = a_buf[2 * j] * inv_m;
-    float ai = a_buf[2 * j + 1] * inv_m;
+  j = 0;
+#ifdef FFTPACK_HAS_AVX
+  for (; j <= n - 8; j += 8) {
+    v8f ar, ai, wr, wi;
+    v8f_deinterleave(a_buf + 2 * j, &ar, &ai);
+    v8f_deinterleave(chirp + 2 * j, &wr, &wi);
+    v8f_storeu(r + j, v8f_fmadd(ar, wr, v8f_mul(ai, wi)));
+  }
+#endif
+#ifdef FFTPACK_HAS_SIMD
+  for (; j <= n - 4; j += 4) {
+    v4f ar, ai, wr, wi;
+    v4f_deinterleave(a_buf + 2 * j, &ar, &ai);
+    v4f_deinterleave(chirp + 2 * j, &wr, &wi);
+    v4f_storeu(r + j, v4f_fmadd(ar, wr, v4f_mul(ai, wi)));
+  }
+#endif
+  for (; j < n; j++) {
+    float ar = a_buf[2 * j];
+    float ai = a_buf[2 * j + 1];
     float wr = chirp[2 * j];
-    float wi = -chirp[2 * j + 1];
-    r[j] = ar * wr - ai * wi;
+    float wi = chirp[2 * j + 1];
+    r[j] = ar * wr + ai * wi;
   }
 }
 #endif

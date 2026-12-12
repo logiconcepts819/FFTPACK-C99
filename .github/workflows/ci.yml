@@ -17,30 +17,53 @@ jobs:
           - name: Linux (GCC)
             os: ubuntu-latest
             cc: gcc
+            run_avx2: true
           - name: Linux (Clang)
             os: ubuntu-latest
             cc: clang
+            run_avx2: true
           - name: macOS (Apple Clang)
             os: macos-latest
             cc: clang
+            run_avx2: false
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
       - name: Build static and shared libraries
-        run: make all CC=${{ matrix.cc }}
+        run: >-
+          make all CC=${{ matrix.cc }}
+          CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
 
       - name: Run numerical verification suite
-        run: make test CC=${{ matrix.cc }}
-
-      - name: Build classic fallback benchmark (-DFFTPACK_NO_BLUESTEIN)
         run: >-
-          make bench_fft_classic CC=${{ matrix.cc }}
+          make test CC=${{ matrix.cc }}
+          CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
+
+      - name: Run 256-bit AVX2+FMA verification suite
+        if: matrix.run_avx2
+        run: >-
+          make test-avx2 CC=${{ matrix.cc }}
+          CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
+
+      - name: Check plain AVX (-mavx, no FMA) compilation
+        if: matrix.run_avx2
+        run: >-
+          ${{ matrix.cc }} -std=c99 -Wall -Wextra -pedantic -Werror -O2 -mavx
+          -fsyntax-only fft.c cfft.c trigfft.c test_fft.c bench_fft.c
+
+      - name: Build scalar Bluestein and classic fallback benchmarks
+        run: >-
+          make bench_fft_scalar bench_fft_classic CC=${{ matrix.cc }}
           CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
 
       - name: Run ASan + UBSan suite
         run: make sanitize CC=${{ matrix.cc }}
+
+      - name: Run ASan + UBSan suite (AVX2+FMA)
+        if: matrix.run_avx2
+        run: make -B sanitize CC=${{ matrix.cc }} SIMD_CFLAGS="-mavx2 -mfma"
 
   msys2:
     name: Windows MSYS2 (${{ matrix.msystem }})
@@ -78,14 +101,23 @@ jobs:
           install: ${{ matrix.packages }}
 
       - name: Build static and shared libraries
-        run: make all
+        run: >-
+          make all
+          CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
 
       - name: Run numerical verification suite
-        run: make test
-
-      - name: Build classic fallback benchmark (-DFFTPACK_NO_BLUESTEIN)
         run: >-
-          make bench_fft_classic.exe
+          make test
+          CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
+
+      - name: Run 256-bit AVX2+FMA verification suite
+        run: >-
+          make test-avx2
+          CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
+
+      - name: Build scalar Bluestein and classic fallback benchmarks
+        run: >-
+          make bench_fft_scalar.exe bench_fft_classic.exe
           CFLAGS="-std=c99 -Wall -Wextra -pedantic -Werror -O2"
 
       - name: Run ASan + UBSan suite
@@ -122,8 +154,16 @@ jobs:
              test_fft.c /Fe:test_fft_dll.exe /link fft.lib
           test_fft_dll.exe
 
-      - name: Build classic fallback library (MSVC /DFFTPACK_NO_BLUESTEIN)
+      - name: Build and test 256-bit AVX2+FMA (MSVC /arch:AVX2)
         run: |
+          cl /nologo /TC /W4 /WX /O2 /arch:AVX2 ^
+             fft.c cfft.c trigfft.c test_fft.c /Fe:test_fft_avx2.exe
+          test_fft_avx2.exe
+
+      - name: Build scalar and classic fallback libraries (MSVC)
+        run: |
+          cl /nologo /TC /W4 /WX /O2 /DFFTPACK_NO_SIMD ^
+             /c fft.c cfft.c trigfft.c
           cl /nologo /TC /W4 /WX /O2 /DFFTPACK_NO_BLUESTEIN ^
              /c fft.c cfft.c trigfft.c
 
