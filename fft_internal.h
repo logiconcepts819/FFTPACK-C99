@@ -38,8 +38,14 @@ static inline void fftpack_factor(int n, int *ifac, const int ntryh[4]) {
     for (;;) {
       int nq = nl / ntry;
       int nr = nl - ntry * nq;
-      if (nr != 0)
+      if (nr != 0) {
+        if (j >= 4 && nq < ntry) {
+          nf++;
+          ifac[nf + 1] = nl;
+          nl = 1;
+        }
         break;
+      }
 
       nf++;
       ifac[nf + 1] = ntry;
@@ -216,14 +222,56 @@ static inline float *fftpack_align32(float *p) {
 
 /* Scratch floats for Bluestein (a_buf + inner_ch + 32-byte alignment slack) */
 static inline size_t fftpack_blue_scratch_floats(int m_max) {
-  return (size_t)(4 * m_max) + 8u;
+  return 4u * (size_t)m_max + 8u;
 }
 
 /* Per-prime Bluestein table size (wa_m + half-kernel_fft + half-chirp),
    rounded up to a multiple of 8 floats (32 bytes) to preserve SIMD alignment */
 static inline size_t fftpack_blue_prime_floats(int ip, int m) {
-  size_t raw = (size_t)(2 * m) + (size_t)(2 * (m / 2 + 1)) + (size_t)(ip + 1);
+  size_t raw = 2u * (size_t)m + 2u * (size_t)(m / 2 + 1) + (size_t)(ip + 1);
   return fftpack_round8(raw);
+}
+
+/* Scans odd prime factors >= 7 of nl (after 2, 3, 5 are stripped), sets
+   *p_max_out to the largest prime >= BLUESTEIN_MIN_PRIME (or 0), and returns
+   total per-prime Bluestein table floats. */
+static inline size_t fftpack_blue_scan_primes(int nl, int *p_max_out) {
+  int p_max = 0;
+  size_t per_prime = 0;
+  for (int d = 7; nl > 1; d += 2) {
+    if (d > nl / d)
+      d = nl;
+    if (nl % d == 0) {
+      if (d >= BLUESTEIN_MIN_PRIME) {
+        int m = fftpack_next_smooth5(2 * d - 1);
+        if (d > p_max)
+          p_max = d;
+        per_prime += fftpack_blue_prime_floats(d, m);
+      }
+      while (nl % d == 0)
+        nl /= d;
+    }
+  }
+  *p_max_out = p_max;
+  return per_prime;
+}
+
+/* Sums per-prime Bluestein table floats from an initialized ifac */
+static inline size_t fftpack_blue_tables_floats_ifac(const int *ifac) {
+  int nf = ifac[1];
+  size_t per_prime = 0;
+  int prev_ip = 0;
+  int blue_idx = 0;
+  for (int k = 0; k < nf; k++) {
+    int ip = ifac[k + 2];
+    if (ip >= BLUESTEIN_MIN_PRIME && ip != prev_ip) {
+      blue_idx++;
+      int m = FFTPACK_IFAC_SUB(ifac, blue_idx)[0];
+      per_prime += fftpack_blue_prime_floats(ip, m);
+      prev_ip = ip;
+    }
+  }
+  return per_prime;
 }
 
 void fftpack_blue_init_tables(int *ifac, float *blue_scratch,

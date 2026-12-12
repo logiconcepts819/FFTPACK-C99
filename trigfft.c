@@ -182,7 +182,7 @@ FFTPACK_API size_t fftpack_dsinti_wsave_len(int n) {
 }
 
 FFTPACK_API void fftpack_dsinti(int n, float *wsave, int *ifac) {
-  if (n <= 1 || n > FFTPACK_MAX_N - 1)
+  if (n <= 2 || n > FFTPACK_MAX_N - 1)
     return;
 
   static const double pi = 3.14159265358979323846264338327950288;
@@ -261,6 +261,8 @@ FFTPACK_API size_t fftpack_ezffti_wsave_len(int n) {
 }
 
 FFTPACK_API void fftpack_ezffti(int n, float *wsave, int *ifac) {
+  if (n <= 2 || n > FFTPACK_MAX_N)
+    return;
   fftpack_drffti(n, wsave + n, ifac);
 }
 
@@ -283,6 +285,7 @@ FFTPACK_API void fftpack_ezfftf(int n, const float *r, float *azero,
   if (n == 2) {
     *azero = 0.5f * (r[0] + r[1]);
     a[0] = 0.5f * (r[0] - r[1]);
+    b[0] = 0.0f;
     return;
   }
 

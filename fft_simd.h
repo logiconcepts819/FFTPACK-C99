@@ -18,8 +18,8 @@
 #include <stdint.h>
 
 #if !defined(FFTPACK_NO_SIMD)
-#  if defined(__SSE__) || defined(_M_X64) || \
-      (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#  if defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #    define FFTPACK_SIMD_X86 1
 #    include <immintrin.h>
      typedef __m128 v4f;
@@ -152,8 +152,13 @@ static inline v4f v4f_conj(v4f a) {
  */
 static inline v4f v4f_cmul(v4f a, v4f w) {
 #if defined(FFTPACK_SIMD_X86)
+#  if defined(__SSE3__) || defined(__AVX__)
+  v4f a_re = _mm_moveldup_ps(a);
+  v4f a_im = _mm_movehdup_ps(a);
+#  else
   v4f a_re = _mm_shuffle_ps(a, a, _MM_SHUFFLE(2, 2, 0, 0));
   v4f a_im = _mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 3, 1, 1));
+#  endif
   v4f w_sw = _mm_shuffle_ps(w, w, _MM_SHUFFLE(2, 3, 0, 1));
 #  if defined(FFTPACK_HAS_FMA)
   return _mm_fmaddsub_ps(a_re, w, _mm_mul_ps(a_im, w_sw));
@@ -190,8 +195,13 @@ static inline v4f v4f_cmul(v4f a, v4f w) {
  */
 static inline v4f v4f_cmul_conj(v4f a, v4f w) {
 #if defined(FFTPACK_SIMD_X86)
+#  if defined(__SSE3__) || defined(__AVX__)
+  v4f a_re = _mm_moveldup_ps(a);
+  v4f a_im = _mm_movehdup_ps(a);
+#  else
   v4f a_re = _mm_shuffle_ps(a, a, _MM_SHUFFLE(2, 2, 0, 0));
   v4f a_im = _mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 3, 1, 1));
+#  endif
   v4f w_sw = _mm_shuffle_ps(w, w, _MM_SHUFFLE(2, 3, 0, 1));
 #  if defined(FFTPACK_HAS_FMA)
   return _mm_fmsubadd_ps(a_im, w_sw, _mm_mul_ps(a_re, w));

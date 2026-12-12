@@ -597,6 +597,8 @@ static int test_length(int n, const char *desc) {
 
     /* 6. EZFFT (reuses ref_rfft for direct forward azero/a/b check) */
     float azero = 0.0f;
+    if (n >= 2 && n % 2 == 0)
+      b[n / 2 - 1] = 123.0f;
     fftpack_ezfftf(n, orig, &azero, a, b, w_ez, ifac_ez);
 
     float cf = 2.0f / (float)n;
@@ -610,11 +612,9 @@ static int test_length(int n, const char *desc) {
     }
     if (n >= 2 && n % 2 == 0) {
       float da_nyq = fabsf(a[n / 2 - 1] - (float)ref_rfft[n - 1] / (float)n);
+      float db_nyq = fabsf(b[n / 2 - 1]);
       if (da_nyq > e_ezfft_fwd) e_ezfft_fwd = da_nyq;
-      if (n > 2) {
-        float db_nyq = fabsf(b[n / 2 - 1]);
-        if (db_nyq > e_ezfft_fwd) e_ezfft_fwd = db_nyq;
-      }
+      if (db_nyq > e_ezfft_fwd) e_ezfft_fwd = db_nyq;
     }
 
     fftpack_ezfftb(n, work, azero, a, b, w_ez, ifac_ez);
@@ -657,6 +657,70 @@ static int test_length(int n, const char *desc) {
   free(ref_cost); free(ref_sint); free(ref_cfft);
   free(w_rfft); free(w_cosq); free(w_sinq);
   free(w_cost); free(w_sint); free(w_ez); free(w_cfft);
+  return ok;
+}
+
+/* Verifies invalid-n guards (no pointer-overflow UB on NULL buffers) and
+   O(sqrt(n)) prime factorization / workspace queries on large primes. */
+static int test_api_edges(void) {
+  int bad_ns[3] = { -5, 0, FFTPACK_MAX_N + 1 };
+  int ok = 1;
+  int i;
+
+  for (i = 0; i < 3; i++) {
+    int n = bad_ns[i];
+    if (fftpack_drffti_wsave_len(n) != 0) ok = 0;
+    if (fftpack_cffti_wsave_len(n)  != 0) ok = 0;
+    if (fftpack_dcosqi_wsave_len(n) != 0) ok = 0;
+    if (fftpack_dsinqi_wsave_len(n) != 0) ok = 0;
+    if (fftpack_dcosti_wsave_len(n) != 0) ok = 0;
+    if (fftpack_dsinti_wsave_len(n) != 0) ok = 0;
+    if (fftpack_ezffti_wsave_len(n) != 0) ok = 0;
+
+    fftpack_drffti(n, NULL, NULL);
+    fftpack_drfftf(n, NULL, NULL, NULL);
+    fftpack_drfftb(n, NULL, NULL, NULL);
+    fftpack_cffti(n, NULL, NULL);
+    fftpack_cfftf(n, NULL, NULL, NULL);
+    fftpack_cfftb(n, NULL, NULL, NULL);
+    fftpack_dcosqi(n, NULL, NULL);
+    fftpack_dcosqf(n, NULL, NULL, NULL);
+    fftpack_dcosqb(n, NULL, NULL, NULL);
+    fftpack_dsinqi(n, NULL, NULL);
+    fftpack_dsinqf(n, NULL, NULL, NULL);
+    fftpack_dsinqb(n, NULL, NULL, NULL);
+    fftpack_dcosti(n, NULL, NULL);
+    fftpack_dcost(n, NULL, NULL, NULL);
+    fftpack_dsinti(n, NULL, NULL);
+    fftpack_dsint(n, NULL, NULL, NULL);
+    fftpack_ezffti(n, NULL, NULL);
+    fftpack_ezfftf(n, NULL, NULL, NULL, NULL, NULL, NULL);
+    fftpack_ezfftb(n, NULL, 0.0f, NULL, NULL, NULL, NULL);
+  }
+
+  /* dsint domain ceiling is FFTPACK_MAX_N - 1 */
+  if (fftpack_dsinti_wsave_len(FFTPACK_MAX_N) != 0) ok = 0;
+  fftpack_dsinti(FFTPACK_MAX_N, NULL, NULL);
+  fftpack_dsint(FFTPACK_MAX_N, NULL, NULL, NULL);
+
+  /* Near-max 32-bit/64-bit prime wsave query + O(sqrt(n)) factor init */
+  if (!check_wsave_bounds(64799952)) ok = 0;
+  if (fftpack_cffti_wsave_len(64799953) == 0) ok = 0;
+  {
+    int p = 131071; /* Mersenne prime 2^17 - 1 */
+    size_t wl = fftpack_drffti_wsave_len(p);
+    float *w = (float *)malloc(wl * sizeof(float));
+    int ifac[FFTPACK_IFAC_LEN];
+    if (w != NULL) {
+      fftpack_drffti(p, w, ifac);
+      if (ifac[0] != p || ifac[1] != 1 || ifac[2] != p)
+        ok = 0;
+      free(w);
+    } else {
+      ok = 0;
+    }
+  }
+
   return ok;
 }
 
@@ -720,6 +784,7 @@ int main(void) {
     {  210, "(2*3*5*7 full mix)"     },
     {  237, "3*79 odd comp blue"     },
     {  257, "(prime 257 bluestein)"  },
+    {  329, "(7*47 gen+blue mix)"    },
     { 2209, "(47*47 double blue)"    },
     { 2491, "(47*53 same-M blue)"    },
     { 3149, "(47*67 diff-M blue)"    },
@@ -744,9 +809,13 @@ int main(void) {
     }
   }
 
+  int edges_ok = test_api_edges();
+
   printf("\nPassed %d / %d full-suite tests (%d signal profiles each).\n",
          passed, num_tests, SIG_COUNT);
   printf("Workspace linear upper bounds (1 <= n <= %d): %s\n",
          sweep_max, sweep_ok ? "PASS" : "FAIL");
-  return (passed == num_tests && sweep_ok) ? 0 : 1;
+  printf("API boundary & large-prime checks: %s\n",
+         edges_ok ? "PASS" : "FAIL");
+  return (passed == num_tests && sweep_ok && edges_ok) ? 0 : 1;
 }

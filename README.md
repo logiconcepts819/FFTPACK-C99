@@ -75,7 +75,7 @@ families.
 | `fft.c` | Real (`rfft`) and quarter-wave cosine (`cosq`) transforms |
 | `cfft.c` | Complex (`cfft`) transforms and 5-smooth `passg_bluestein` |
 | `trigfft.c` | Quarter-wave sine (`sinq`), `cost`, `sint`, and `ezfft` |
-| `test_fft.c` | 63-length (4-profile) test suite vs. double DFT/DCT oracle |
+| `test_fft.c` | 64-length (4-profile) test suite vs. double DFT/DCT oracle |
 | `bench_fft.c` | Single forward `rfft` and `cfft` latency microbenchmark |
 | `Makefile` | Builds static/shared libraries, tests, and benchmarks |
 
@@ -241,7 +241,7 @@ void run_ezfft(int n, const float *input, float *reconstructed) {
 | `make` | Builds `libfft.a`, shared library, and `test_fft` |
 | `make static` | Builds only the static library (`libfft.a`) |
 | `make shared` | Builds only the shared library (`.so` / `.dylib` / `.dll`) |
-| `make test` | Runs the 63-length (4-profile) numerical verification suite |
+| `make test` | Runs the 64-length (4-profile) numerical verification suite |
 | `make test-avx2` | Builds and runs the test suite with `-mavx2 -mfma` |
 | `make test-arm64` | Cross-compile and run tests under QEMU ARM64 |
 | `make bench` | Builds and runs `bench_fft` with Bluestein and SSE3 SIMD |

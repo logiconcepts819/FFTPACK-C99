@@ -64,11 +64,12 @@ SCALAR_OBJS    := $(LIB_SRCS:.c=.scalar.o) $(BENCH_SRC:.c=.scalar.o)
 CLASSIC_BIN    := bench_fft_classic$(EXE_EXT)
 CLASSIC_OBJS   := $(LIB_SRCS:.c=.classic.o) $(BENCH_SRC:.c=.classic.o)
 
-AVX2_CFLAGS    ?= -mavx2 -mfma
-TEST_AVX2_BIN  := test_fft_avx2$(EXE_EXT)
-TEST_AVX2_OBJS := $(LIB_SRCS:.c=.avx2.o) $(TEST_SRC:.c=.avx2.o)
-BENCH_AVX2_BIN := bench_fft_avx2$(EXE_EXT)
-BENCH_AVX2_OBJS := $(LIB_SRCS:.c=.avx2.o) $(BENCH_SRC:.c=.avx2.o)
+AVX2_CFLAGS     ?= -mavx2 -mfma
+AVX2_LIB_OBJS   := $(LIB_SRCS:.c=.avx2.o)
+TEST_AVX2_BIN   := test_fft_avx2$(EXE_EXT)
+TEST_AVX2_OBJS  := $(AVX2_LIB_OBJS) $(TEST_SRC:.c=.avx2.o)
+BENCH_AVX2_BIN  := bench_fft_avx2$(EXE_EXT)
+BENCH_AVX2_OBJS := $(AVX2_LIB_OBJS) $(BENCH_SRC:.c=.avx2.o)
 
 SAN_BIN        := test_fft_san$(EXE_EXT)
 SAN_OBJS       := $(LIB_SRCS:.c=.san.o) $(TEST_SRC:.c=.san.o)
@@ -78,8 +79,8 @@ SAN_FLAGS      := -std=c99 -Wall -Wextra -pedantic -O1 -g \
 HDRS           := fftpack_c99.h
 INTERNAL_HDRS  := fft_internal.h fft_simd.h
 
-.PHONY: all static shared test test-arm64 test-avx2 bench bench-avx2 \
-        bench-scalar bench-classic sanitize clean install help
+.PHONY: all lib static shared test test-arm64 test-avx2 bench bench-avx2 \
+        bench-scalar bench-classic sanitize clean install uninstall
 
 all: lib $(TEST_BIN)
 
@@ -180,7 +181,8 @@ uninstall:
 clean:
 	rm -f $(STATIC_OBJS) $(SHARED_OBJS) \
 	      $(TEST_OBJ) $(BENCH_OBJ) $(SCALAR_OBJS) $(CLASSIC_OBJS) \
-	      $(TEST_AVX2_OBJS) $(BENCH_AVX2_OBJS) $(SAN_OBJS) \
+	      $(AVX2_LIB_OBJS) $(TEST_SRC:.c=.avx2.o) $(BENCH_SRC:.c=.avx2.o) \
+	      $(SAN_OBJS) \
 	      $(STATIC_LIB) $(SHARED_LIB) $(IMPLIB) \
 	      $(TEST_BIN) $(TEST_ARM64_BIN) $(TEST_AVX2_BIN) $(BENCH_BIN) \
 	      $(BENCH_AVX2_BIN) $(SCALAR_BIN) $(CLASSIC_BIN) $(SAN_BIN)

@@ -56,8 +56,8 @@ extern "C" {
  * uniform):
  *   - 64-bit: 7 * 11 * 13 * 17 * 19 * 23 * 29 - 1 = 215,656,440 (ensures at
  *     most 6 distinct Bluestein primes >= 7 fit in FFTPACK_IFAC_LEN = 140,
- *     and stays well below the 4 * next_smooth5(2 * p - 1) <= INT32_MAX
- *     signed-index ceiling of 265,720,500).
+ *     and stays well below the 2 * next_smooth5(2 * p - 1) + 1 <= INT32_MAX
+ *     signed-index ceiling of 531,441,000).
  *   - 32-bit: bounded so fftpack_dsinti_wsave_len(n) * sizeof(float) <=
  *     SIZE_MAX for all n <= FFTPACK_MAX_N - 1 (n = 64,800,036 would require
  *     prime n + 1 = 64,800,037; worst valid case is n = 64,799,952 with prime
@@ -73,13 +73,13 @@ extern "C" {
 /*
  * Required length of the integer prime-factorization buffer (ifac):
  *   20 entries for the primary factorization of n (2 header entries + up to
- *   18 prime/radix factors, plus cached m_max at index 19) + up to 6 * 20 = 120
- *   entries caching the 5-smooth convolution factorizations ifac_m for each
- *   distinct Bluestein prime factor dividing n. At most 5 distinct primes
- *   >= 29 (and at most 6 distinct primes >= 7, since 7*11*13*17*19*23*29 >
- *   215,656,440) can divide n <= FFTPACK_MAX_N, so 140 covers all default
- *   AVX/SIMD/scalar thresholds and any custom -DBLUESTEIN_MIN_PRIME >= 7
- *   override.
+ *   17 prime/radix factors at indices 2..18, plus cached m_max at index 19)
+ *   + up to 6 * 20 = 120 entries caching the 5-smooth factorizations ifac_m
+ *   (2 header entries + up to 18 factors at indices 2..19) for each distinct
+ *   Bluestein prime factor dividing n. At most 5 distinct primes >= 29 (and
+ *   at most 6 distinct primes >= 7, since 7*11*13*17*19*23*29 > 215,656,440)
+ *   can divide n <= FFTPACK_MAX_N, so 140 covers all default AVX/SIMD/scalar
+ *   thresholds and any custom -DBLUESTEIN_MIN_PRIME >= 7 override.
  */
 #define FFTPACK_IFAC_LEN 140
 
@@ -161,6 +161,7 @@ FFTPACK_API void fftpack_cfftb(int n, float *c, float *wsave, int *ifac);
  *     - ifac:  int[FFTPACK_IFAC_LEN]
  *
  *   Odd Discrete Sine (fftpack_dsinti / fftpack_dsint):
+ *     - n:     1 <= n <= FFTPACK_MAX_N - 1 (uses internal length-(n + 1) RFFT)
  *     - wsave: float[fftpack_dsinti_wsave_len(n)]
  *              (equals float[(7 * n) / 2 + 3] when Bluestein dispatch is
  *               inactive for n + 1; at most float[19 * n] when active)

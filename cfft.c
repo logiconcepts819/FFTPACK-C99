@@ -67,44 +67,28 @@ static void cffti1(int n, float *wa, int *ifac) {
 FFTPACK_API size_t fftpack_cffti_wsave_len(int n) {
   if (n <= 0 || n > FFTPACK_MAX_N) return 0;
 #ifdef FFTPACK_NO_BLUESTEIN
-  return (size_t)(4 * n);
+  return 4u * (size_t)n;
 #else
   if (n == 1)
     return 4;
 
   int nl = n;
   int p_max = 0;
-  size_t per_prime_floats = 0;
-
   while (nl % 2 == 0) nl /= 2;
   while (nl % 3 == 0) nl /= 3;
   while (nl % 5 == 0) nl /= 5;
 
-  for (int d = 7; nl > 1; d += 2) {
-    if (d * d > nl)
-      d = nl;
-    if (nl % d == 0) {
-      if (d >= BLUESTEIN_MIN_PRIME) {
-        int m = fftpack_next_smooth5(2 * d - 1);
-        if (d > p_max)
-          p_max = d;
-        per_prime_floats += fftpack_blue_prime_floats(d, m);
-      }
-      while (nl % d == 0)
-        nl /= d;
-    }
-  }
-
+  size_t per_prime_floats = fftpack_blue_scan_primes(nl, &p_max);
   if (p_max == 0)
-    return (size_t)(4 * n);
+    return 4u * (size_t)n;
 
   int m_max = fftpack_next_smooth5(2 * p_max - 1);
   size_t scratch = fftpack_blue_scratch_floats(m_max);
   if (p_max == n)
     return scratch + per_prime_floats;
 
-  size_t wa_len = fftpack_round8((size_t)(2 * (n - p_max)));
-  return (size_t)(2 * n) + wa_len + scratch + per_prime_floats;
+  size_t wa_len = fftpack_round8(2u * (size_t)(n - p_max));
+  return 2u * (size_t)n + wa_len + scratch + per_prime_floats;
 #endif
 }
 
@@ -201,7 +185,7 @@ FFTPACK_API void fftpack_cffti(int n, float *wsave, int *ifac) {
   int m_max = fftpack_next_smooth5(2 * p_max - 1);
   ifac[FFTPACK_IFAC_MMAX_SLOT] = m_max;
 
-  size_t wa_len = (nf == 1) ? 0u : fftpack_round8((size_t)(2 * (n - p_max)));
+  size_t wa_len = (nf == 1) ? 0u : fftpack_round8(2u * (size_t)(n - p_max));
   float *blue_scratch = (nf == 1) ? wsave : (wsave + 2 * n + wa_len);
   float *prime_tables = blue_scratch + fftpack_blue_scratch_floats(m_max);
 
@@ -282,7 +266,7 @@ static void NAME(int ido, int l1, const float * FFTPACK_RESTRICT cc, \
   int t0 = l1 * ido; \
   int c_step = 2 * ido; \
   int h_step = ido; \
-  if (ido <= 2) { \
+  if (ido == 2) { \
     k = 0; \
     CFFT_SIMD_PASS2_IDO2 \
     for (; k < l1; k++) { \
@@ -903,6 +887,14 @@ static void passg(int * FFTPACK_RESTRICT nac, int ido, int ip, int l1,
         float *hj  = ch + k * ido + j  * idl1;
         float *hjc = ch + k * ido + jc * idl1;
         i = 0;
+#ifdef FFTPACK_HAS_AVX
+        for (; i <= ido - 8; i += 8) {
+          v8f a = v8f_loadu(cj + i);
+          v8f b = v8f_loadu(cjc + i);
+          v8f_storeu(hj  + i, v8f_add(a, b));
+          v8f_storeu(hjc + i, v8f_sub(a, b));
+        }
+#endif
 #ifdef FFTPACK_HAS_SIMD
         for (; i <= ido - 4; i += 4) {
           v4f a = v4f_loadu(cj + i);
@@ -1007,6 +999,11 @@ static void passg(int * FFTPACK_RESTRICT nac, int ido, int ip, int l1,
   for (j = 1; j < ipph; j++) {
     const float *ch_j = ch + j * idl1;
     ik = 0;
+#ifdef FFTPACK_HAS_AVX
+    for (; ik <= idl1 - 8; ik += 8) {
+      v8f_storeu(ch + ik, v8f_add(v8f_loadu(ch + ik), v8f_loadu(ch_j + ik)));
+    }
+#endif
 #ifdef FFTPACK_HAS_SIMD
     for (; ik <= idl1 - 4; ik += 4) {
       v4f_storeu(ch + ik, v4f_add(v4f_loadu(ch + ik), v4f_loadu(ch_j + ik)));
@@ -1024,6 +1021,14 @@ static void passg(int * FFTPACK_RESTRICT nac, int ido, int ip, int l1,
     float *ch_j  = ch + j  * idl1;
     float *ch_jc = ch + jc * idl1;
     ik = 0;
+#ifdef FFTPACK_HAS_AVX
+    for (; ik <= idl1 - 8; ik += 8) {
+      v8f vj  = v8f_loadu(c2_j  + ik);
+      v8f vjc = v8f_mul_neg_i_pos(v8f_loadu(c2_jc + ik));
+      v8f_storeu(ch_j  + ik, v8f_add(vj, vjc));
+      v8f_storeu(ch_jc + ik, v8f_sub(vj, vjc));
+    }
+#endif
 #ifdef FFTPACK_HAS_SIMD
     for (; ik <= idl1 - 4; ik += 4) {
       v4f vj  = v4f_loadu(c2_j  + ik);
@@ -1080,6 +1085,19 @@ static void passg(int * FFTPACK_RESTRICT nac, int ido, int ip, int l1,
         const float *hp = ch + (k * ido) + j * idl1;
         float *cp = cc + (k * ido) + j * idl1;
         i = 2;
+#ifdef FFTPACK_HAS_AVX
+        if (is_fwd) {
+          for (; i <= ido - 8; i += 8) {
+            v8f_storeu(cp + i, v8f_cmul_conj(v8f_loadu(hp + i),
+                                             v8f_loadu(waj + i)));
+          }
+        } else {
+          for (; i <= ido - 8; i += 8) {
+            v8f_storeu(cp + i, v8f_cmul(v8f_loadu(hp + i),
+                                        v8f_loadu(waj + i)));
+          }
+        }
+#endif
 #ifdef FFTPACK_HAS_SIMD
         if (is_fwd) {
           for (; i <= ido - 4; i += 4) {
@@ -1288,17 +1306,19 @@ static inline void bluestein_cmul_chirp_isign(float *dst, const float *a,
   }
 }
 
-static inline void bluestein_chirp_at(const float *chirp, int ip, int half,
-                                      int j, float isign,
-                                      float *wr, float *wi) {
-  if (j <= half) {
-    *wr = chirp[2 * j];
-    *wi = -isign * chirp[2 * j + 1];
-  } else {
-    int jc = ip - j;
-    *wr = -chirp[2 * jc];
-    *wi = isign * chirp[2 * jc + 1];
-  }
+/* In-place length-ip complex Bluestein DFT on aligned a_buf[0..2*m-1] */
+void fftpack_blue_exec_inplace(int ip, float *a_buf, float *inner_ch,
+                               const float *chirp, const float *kernel_fft,
+                               float *wa_m, const int *ifac_m, float isign) {
+  int m = ifac_m[0];
+  bluestein_cmul_chirp_isign(a_buf, a_buf, chirp, ip, isign);
+  memset(a_buf + 2 * ip, 0, (size_t)(2 * (m - ip)) * sizeof(float));
+
+  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
+  bluestein_cmul_kernel_isign(a_buf, kernel_fft, m, isign);
+  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
+
+  bluestein_cmul_chirp_isign(a_buf, a_buf, chirp, ip, isign);
 }
 
 /* O(ip log ip) Bluestein replacement for passg when
@@ -1317,7 +1337,6 @@ static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
   int i, j, k;
   int idot = ido / 2;
   int m = ifac_m[0];
-  int half = (ip - 1) / 2;
 
   float * FFTPACK_RESTRICT a_buf = fftpack_align32(blue_scratch);
   float * FFTPACK_RESTRICT inner_ch = a_buf + 2 * m;
@@ -1334,14 +1353,11 @@ static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
       if (l1 == 1) {
         bluestein_cmul_chirp_isign(ch, a_buf, chirp, ip, isign);
       } else {
+        bluestein_cmul_chirp_isign(a_buf, a_buf, chirp, ip, isign);
         for (j = 0; j < ip; j++) {
-          float ar = a_buf[2 * j];
-          float ai = a_buf[2 * j + 1];
-          float wr, wi;
-          bluestein_chirp_at(chirp, ip, half, j, isign, &wr, &wi);
           float *h_out = ch + 2 * k + j * idl1;
-          h_out[0] = ar * wr - ai * wi;
-          h_out[1] = ar * wi + ai * wr;
+          h_out[0] = a_buf[2 * j];
+          h_out[1] = a_buf[2 * j + 1];
         }
       }
     }
@@ -1355,40 +1371,23 @@ static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
 
       for (j = 0; j < ip; j++) {
         const float *c_in = cc + idx_re + (j + k * ip) * ido;
-        float xr = c_in[0];
-        float xi = c_in[1];
-        float wr, wi;
-        bluestein_chirp_at(chirp, ip, half, j, isign, &wr, &wi);
-        a_buf[2 * j]     = xr * wr - xi * wi;
-        a_buf[2 * j + 1] = xr * wi + xi * wr;
+        a_buf[2 * j]     = c_in[0];
+        a_buf[2 * j + 1] = c_in[1];
       }
-      memset(a_buf + 2 * ip, 0, (size_t)(2 * (m - ip)) * sizeof(float));
 
-      cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
-      bluestein_cmul_kernel_isign(a_buf, kernel_fft, m, isign);
-      cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
+      fftpack_blue_exec_inplace(ip, a_buf, inner_ch, chirp, kernel_fft,
+                                wa_m, ifac_m, isign);
 
-      {
-        float ar = a_buf[0];
-        float ai = a_buf[1];
-        float wr = chirp[0];
-        float wi = -isign * chirp[1];
-        float *h_out = ch + idx_re + (k * ido);
-        h_out[0] = ar * wr - ai * wi;
-        h_out[1] = ar * wi + ai * wr;
-      }
+      float *h_base = ch + idx_re + k * ido;
+      h_base[0] = a_buf[0];
+      h_base[1] = a_buf[1];
       for (j = 1; j < ip; j++) {
-        float ar = a_buf[2 * j];
-        float ai = a_buf[2 * j + 1];
-        float wr, wi;
-        bluestein_chirp_at(chirp, ip, half, j, isign, &wr, &wi);
-        float dr = ar * wr - ai * wi;
-        float di = ar * wi + ai * wr;
-
+        float dr = a_buf[2 * j];
+        float di = a_buf[2 * j + 1];
         int tw_idx = (j - 1) * ido + idx_re;
         float tr = wa_stage[tw_idx];
         float ti = wa_stage[tw_idx + 1];
-        float *h_out = ch + idx_re + (k * ido) + j * idl1;
+        float *h_out = h_base + j * idl1;
         h_out[0] = tr * dr - isign * ti * di;
         h_out[1] = tr * di + isign * ti * dr;
       }
@@ -1398,43 +1397,41 @@ static void passg_bluestein(int * FFTPACK_RESTRICT nac, int ido, int ip,
   *nac = 1;
 }
 
-/* In-place length-ip complex Bluestein DFT on aligned a_buf[0..2*m-1] */
-void fftpack_blue_exec_inplace(int ip, float *a_buf, float *inner_ch,
-                               const float *chirp, const float *kernel_fft,
-                               float *wa_m, const int *ifac_m, float isign) {
-  int m = ifac_m[0];
-  bluestein_cmul_chirp_isign(a_buf, a_buf, chirp, ip, isign);
-  memset(a_buf + 2 * ip, 0, (size_t)(2 * (m - ip)) * sizeof(float));
+typedef struct {
+  const int *ifac_m;
+  int m;
+  float *a_buf;
+  float *inner_ch;
+  float *wa_m;
+  const float *kernel_fft;
+  const float *chirp;
+} blue_prime_ctx_t;
 
-  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
-  bluestein_cmul_kernel_isign(a_buf, kernel_fft, m, isign);
-  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
-
-  bluestein_cmul_chirp_isign(a_buf, a_buf, chirp, ip, isign);
+static inline void blue_prime_ctx_init(blue_prime_ctx_t *ctx, float *wsave,
+                                       const int *ifac) {
+  ctx->ifac_m     = FFTPACK_IFAC_SUB(ifac, 1);
+  ctx->m          = ctx->ifac_m[0];
+  ctx->a_buf      = fftpack_align32(wsave);
+  ctx->inner_ch   = ctx->a_buf + 2 * ctx->m;
+  ctx->wa_m       = wsave + fftpack_blue_scratch_floats(ctx->m);
+  ctx->kernel_fft = ctx->wa_m + 2 * ctx->m;
+  ctx->chirp      = ctx->kernel_fft + 2 * (ctx->m / 2 + 1);
 }
 
 /* Direct in-place Bluestein complex FFT for pure prime n >= BLUESTEIN_MIN */
 static void cfftf_bluestein_prime(int n, float *c, float *wsave,
                                   const int *ifac, float isign) {
-  const int *ifac_m       = FFTPACK_IFAC_SUB(ifac, 1);
-  int m                   = ifac_m[0];
-  float *blue_scratch     = wsave;
-  float *prime_tables     = blue_scratch + fftpack_blue_scratch_floats(m);
-  float *wa_m             = prime_tables;
-  const float *kernel_fft = wa_m + 2 * m;
-  const float *chirp      = kernel_fft + 2 * (m / 2 + 1);
+  blue_prime_ctx_t ctx;
+  blue_prime_ctx_init(&ctx, wsave, ifac);
 
-  float *a_buf    = fftpack_align32(blue_scratch);
-  float *inner_ch = a_buf + 2 * m;
+  bluestein_cmul_chirp_isign(ctx.a_buf, c, ctx.chirp, n, isign);
+  memset(ctx.a_buf + 2 * n, 0, (size_t)(2 * (ctx.m - n)) * sizeof(float));
 
-  bluestein_cmul_chirp_isign(a_buf, c, chirp, n, isign);
-  memset(a_buf + 2 * n, 0, (size_t)(2 * (m - n)) * sizeof(float));
+  cfftf1(ctx.m, ctx.a_buf, ctx.inner_ch, ctx.wa_m, ctx.ifac_m, -1.0f);
+  bluestein_cmul_kernel_isign(ctx.a_buf, ctx.kernel_fft, ctx.m, isign);
+  cfftf1(ctx.m, ctx.a_buf, ctx.inner_ch, ctx.wa_m, ctx.ifac_m, +1.0f);
 
-  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
-  bluestein_cmul_kernel_isign(a_buf, kernel_fft, m, isign);
-  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
-
-  bluestein_cmul_chirp_isign(c, a_buf, chirp, n, isign);
+  bluestein_cmul_chirp_isign(c, ctx.a_buf, ctx.chirp, n, isign);
 }
 #endif
 
@@ -1457,7 +1454,7 @@ static void cfftf1(int n, float *c, float *ch, float *wa,
   int blue_idx = 0;
   if (p_max > 0) {
     int m_max    = ifac[FFTPACK_IFAC_MMAX_SLOT];
-    blue_scratch = wa + fftpack_round8((size_t)(2 * (n - p_max)));
+    blue_scratch = wa + fftpack_round8(2u * (size_t)(n - p_max));
     prime_tables = blue_scratch + fftpack_blue_scratch_floats(m_max);
   }
 #endif
@@ -1776,60 +1773,44 @@ static inline void bluestein_real_post_chirp(
 void fftpack_cfftf_real_prime(int n, float * FFTPACK_RESTRICT r,
                               float * FFTPACK_RESTRICT wsave,
                               const int * FFTPACK_RESTRICT ifac) {
-  const int *ifac_m       = FFTPACK_IFAC_SUB(ifac, 1);
-  int m                   = ifac_m[0];
-  float *blue_scratch     = wsave;
-  float *prime_tables     = blue_scratch + fftpack_blue_scratch_floats(m);
-  float *wa_m             = prime_tables;
-  const float *kernel_fft = wa_m + 2 * m;
-  const float *chirp      = kernel_fft + 2 * (m / 2 + 1);
-
-  float *a_buf    = fftpack_align32(blue_scratch);
-  float *inner_ch = a_buf + 2 * m;
+  blue_prime_ctx_t ctx;
+  blue_prime_ctx_init(&ctx, wsave, ifac);
 
   /* 1. Pre-multiply real input r[0..n-1] by chirp into a_buf */
-  bluestein_real_pre_chirp(a_buf, r, chirp, n);
-  memset(a_buf + 2 * n, 0, (size_t)(2 * (m - n)) * sizeof(float));
+  bluestein_real_pre_chirp(ctx.a_buf, r, ctx.chirp, n);
+  memset(ctx.a_buf + 2 * n, 0, (size_t)(2 * (ctx.m - n)) * sizeof(float));
 
   /* 2. Forward length-m FFT, pointwise kernel multiply (includes 1/m),
      inverse length-m FFT */
-  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
-  bluestein_cmul_kernel_vec(a_buf, kernel_fft, m);
-  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
+  cfftf1(ctx.m, ctx.a_buf, ctx.inner_ch, ctx.wa_m, ctx.ifac_m, -1.0f);
+  bluestein_cmul_kernel_vec(ctx.a_buf, ctx.kernel_fft, ctx.m);
+  cfftf1(ctx.m, ctx.a_buf, ctx.inner_ch, ctx.wa_m, ctx.ifac_m, +1.0f);
 
   /* 3. Post-multiply by chirp and pack directly into FFTPACK half-complex
      r[0..n-1] */
-  r[0] = a_buf[0] * chirp[0] - a_buf[1] * chirp[1];
-  bluestein_cmul_vec(r + 1, a_buf + 2, chirp + 2, (n - 1) / 2);
+  r[0] = ctx.a_buf[0] * ctx.chirp[0] - ctx.a_buf[1] * ctx.chirp[1];
+  bluestein_cmul_vec(r + 1, ctx.a_buf + 2, ctx.chirp + 2, (n - 1) / 2);
 }
 
 void fftpack_cfftb_real_prime(int n, float * FFTPACK_RESTRICT r,
                               float * FFTPACK_RESTRICT wsave,
                               const int * FFTPACK_RESTRICT ifac) {
-  const int *ifac_m       = FFTPACK_IFAC_SUB(ifac, 1);
-  int m                   = ifac_m[0];
-  float *blue_scratch     = wsave;
-  float *prime_tables     = blue_scratch + fftpack_blue_scratch_floats(m);
-  float *wa_m             = prime_tables;
-  const float *kernel_fft = wa_m + 2 * m;
-  const float *chirp      = kernel_fft + 2 * (m / 2 + 1);
-
-  float *a_buf    = fftpack_align32(blue_scratch);
-  float *inner_ch = a_buf + 2 * m;
+  blue_prime_ctx_t ctx;
+  blue_prime_ctx_init(&ctx, wsave, ifac);
 
   /* 1. Unpack Hermitian half-complex r[0..n-1] and pre-multiply by conj(chirp)
      into a_buf */
-  bluestein_hermitian_pre_chirp(a_buf, r, chirp, n);
-  memset(a_buf + 2 * n, 0, (size_t)(2 * (m - n)) * sizeof(float));
+  bluestein_hermitian_pre_chirp(ctx.a_buf, r, ctx.chirp, n);
+  memset(ctx.a_buf + 2 * n, 0, (size_t)(2 * (ctx.m - n)) * sizeof(float));
 
   /* 2. Forward length-m FFT, pointwise conjugate kernel multiply
      (includes 1/m), inverse length-m FFT */
-  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, -1.0f);
-  bluestein_cmul_kernel_conj_vec(a_buf, kernel_fft, m);
-  cfftf1(m, a_buf, inner_ch, wa_m, ifac_m, +1.0f);
+  cfftf1(ctx.m, ctx.a_buf, ctx.inner_ch, ctx.wa_m, ctx.ifac_m, -1.0f);
+  bluestein_cmul_kernel_conj_vec(ctx.a_buf, ctx.kernel_fft, ctx.m);
+  cfftf1(ctx.m, ctx.a_buf, ctx.inner_ch, ctx.wa_m, ctx.ifac_m, +1.0f);
 
   /* 3. Post-multiply by conj(chirp) and write real outputs directly into
      r[0..n-1] */
-  bluestein_real_post_chirp(r, a_buf, chirp, n);
+  bluestein_real_post_chirp(r, ctx.a_buf, ctx.chirp, n);
 }
 #endif

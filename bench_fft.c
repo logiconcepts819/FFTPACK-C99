@@ -30,9 +30,9 @@ static double now_sec(void) {
 static void bench_length(int n, const char *desc, int iters) {
   size_t sz_n  = (size_t)n * sizeof(float);
   size_t sz_2n = (size_t)(2 * n) * sizeof(float);
-  /* 20 * n is large enough for both baseline (4 * n) and Bluestein
-     (<= 19 * n) */
-  size_t wsave_bytes = (size_t)(20 * n) * sizeof(float);
+  size_t wr_len = fftpack_drffti_wsave_len(n);
+  size_t wc_len = fftpack_cffti_wsave_len(n);
+  size_t wsave_bytes = ((wr_len > wc_len) ? wr_len : wc_len) * sizeof(float);
 
   float *r_orig = (float *)malloc(sz_n);
   float *r_work = (float *)malloc(sz_n);
