@@ -5,7 +5,7 @@
  ****************************************************************************
 
   file: fft_internal.h
-  function: Internal declarations and shared helpers for FFTPACK-C99
+  function: Internal declarations, arena allocator, and shared helpers
   notes: Private header shared across translation units (not installed)
 
  ****************************************************************************/
@@ -26,6 +26,101 @@
 #    define FFTPACK_RESTRICT
 #  endif
 #endif
+
+/* ==========================================================================
+ * Two-Pass Contiguous Arena Bump Allocator
+ *   - Dry-run mode (base == NULL): computes exact byte size with worst-case
+ *     31-byte SIMD alignment slack on the first >pointer-aligned allocation.
+ *   - Carve mode (base != NULL): carves non-overlapping typed sub-buffers
+ *     with plan header at offset 0 (so free(plan) works directly) and all
+ *     32-byte SIMD slices aligned to hardware 32-byte boundaries.
+ * ========================================================================== */
+
+#define FFTPACK_PLAN_ALIGN sizeof(void *)
+
+typedef struct {
+  unsigned char *base;
+  size_t offset;
+  size_t sync_origin;
+  int synced32;
+  int overflow;
+} fftpack_arena_t;
+
+static inline void fftpack_arena_init(fftpack_arena_t *c, void *mem) {
+  c->base        = (unsigned char *)mem;
+  c->offset      = 0u;
+  c->sync_origin = 0u;
+  c->synced32    = 0;
+  c->overflow    = 0;
+}
+
+static inline int fftpack_mem_is_aligned(const void *mem) {
+  return mem != NULL &&
+         (((uintptr_t)mem & (uintptr_t)(FFTPACK_PLAN_ALIGN - 1u)) == 0u);
+}
+
+static inline void *fftpack_arena_alloc(fftpack_arena_t *c, size_t count,
+                                        size_t elem_size, size_t align) {
+  if (c->overflow || count == 0u)
+    return NULL;
+  if (elem_size > 0u && count > SIZE_MAX / elem_size) {
+    c->overflow = 1;
+    return NULL;
+  }
+  size_t bytes = count * elem_size;
+
+  if (!c->synced32 && align > FFTPACK_PLAN_ALIGN) {
+    size_t pad = 31u;
+    if (c->base != NULL) {
+      uintptr_t addr = (uintptr_t)c->base + (uintptr_t)c->offset;
+      uintptr_t aligned = (addr + (uintptr_t)31u) & ~(uintptr_t)31u;
+      pad = (size_t)(aligned - addr);
+    }
+    if (c->offset > SIZE_MAX - pad) {
+      c->overflow = 1;
+      return NULL;
+    }
+    c->offset += pad;
+    c->sync_origin = c->offset;
+    c->synced32 = 1;
+  }
+
+  size_t base_org = c->synced32 ? c->sync_origin : 0u;
+  size_t rel = c->offset - base_org;
+  size_t mask = align - 1u;
+  if (rel > SIZE_MAX - mask) {
+    c->overflow = 1;
+    return NULL;
+  }
+  size_t aligned_rel = (rel + mask) & ~mask;
+  if (base_org > SIZE_MAX - aligned_rel ||
+      base_org + aligned_rel > SIZE_MAX - bytes) {
+    c->overflow = 1;
+    return NULL;
+  }
+  size_t start = base_org + aligned_rel;
+  c->offset = start + bytes;
+  return (c->base != NULL) ? (void *)(c->base + start) : NULL;
+}
+
+/* Advances p by 0..7 floats to a 32-byte boundary (requires +8 float slack) */
+static inline float *fftpack_align32(float *p) {
+  uintptr_t rem = (uintptr_t)p & 31u;
+  size_t pad = (rem == 0u) ? 0u : ((32u - rem) / sizeof(float));
+  return p + pad;
+}
+
+/* Rounds a float count up to a multiple of 8 floats (32 bytes) */
+static inline size_t fftpack_round8(size_t count) {
+  return (count + 7u) & ~(size_t)7u;
+}
+
+/* Base ifac capacity: 2 header entries + up to 18 radix/prime factors */
+#define FFTPACK_IFAC_MAX 20
+
+/* Stack scratch threshold (m <= 256 -> 1024 floats = 4 KiB stack buffer) */
+#define FFTPACK_INIT_STACK_M     256
+#define FFTPACK_INIT_STACK_FLOATS (4 * FFTPACK_INIT_STACK_M)
 
 /* Shared Netlib FFTPACK prime/radix factorization helper */
 static inline void fftpack_factor(int n, int *ifac, const int ntryh[4]) {
@@ -142,20 +237,11 @@ static inline void fftpack_vec_fmadd_pair(
   }
 }
 
-/* O(nf) workspace length query using an already-initialized drffti ifac */
-size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac);
-
-/* Base ifac block size: 2 header entries + up to 17 factors + m_max at slot 19
-   in primary ifac (or 2 header + up to 18 factors in 5-smooth ifac_m) */
-#define FFTPACK_IFAC_STRIDE      20
-#define FFTPACK_IFAC_MMAX_SLOT   (FFTPACK_IFAC_STRIDE - 1)
-#define FFTPACK_IFAC_SUB(ifac, idx) ((ifac) + FFTPACK_IFAC_STRIDE * (idx))
-
 #ifndef FFTPACK_NO_BLUESTEIN
 /*
- * Prime crossover threshold between O(p^2) generic passg/dradfg
- * and O(p log p) 5-smooth Bluestein convolution (applies uniformly to both
- * complex and real transforms). Overridable via -DBLUESTEIN_MIN_PRIME=...
+ * Prime crossover threshold between O(p^2) generic passg/dradfg and O(p log p)
+ * 5-smooth Rader / Bluestein convolution (uniform across complex and real
+ * transforms). Overridable via -DBLUESTEIN_MIN_PRIME=...
  */
 #  ifdef FFTPACK_HAS_AVX
 #    ifndef BLUESTEIN_MIN_PRIME
@@ -173,18 +259,6 @@ size_t fftpack_drffti_wsave_len_ifac(int n, const int *ifac);
 
 #  if BLUESTEIN_MIN_PRIME < 7
 #    error "BLUESTEIN_MIN_PRIME must be >= 7 (radices 2, 3, 4, 5 are built-in)"
-#  endif
-
-/*
- * Maximum prime using the 5-smooth Rader fast path (when p - 1 = 2^a 3^b 5^c).
- * Capped at 2^20 by default so Rader's scatter/gather working set stays
- * L3-resident; must not exceed 2^24 (16777216) so float perm indices are exact.
- */
-#  ifndef RADER_MAX_PRIME
-#    define RADER_MAX_PRIME 1048576
-#  endif
-#  if RADER_MAX_PRIME > 16777216
-#    error "RADER_MAX_PRIME must be <= 16777216 (IEEE-754 float exact int cap)"
 #  endif
 
 /* Smallest 5-smooth integer (2^a * 3^b * 5^c) >= target */
@@ -212,10 +286,9 @@ static inline int fftpack_next_smooth5(int target) {
   return best;
 }
 
-/* True if odd prime ip uses the 5-smooth Rader fast path (ip - 1 = 2^a 3^b 5^c)
-   instead of zero-padded Bluestein */
+/* True if odd prime ip uses 5-smooth Rader (ip - 1 = 2^a 3^b 5^c) */
 static inline int fftpack_is_rader_prime(int ip) {
-  if (ip < BLUESTEIN_MIN_PRIME || ip > RADER_MAX_PRIME)
+  if (ip < BLUESTEIN_MIN_PRIME)
     return 0;
   int m = ip - 1;
   while ((m & 1) == 0) m >>= 1;
@@ -224,9 +297,7 @@ static inline int fftpack_is_rader_prime(int ip) {
   return m == 1;
 }
 
-/* Inner 5-smooth FFT length m for prime ip >= BLUESTEIN_MIN_PRIME:
-   m == ip - 1 (< ip) for Rader primes, or next_smooth5(2*ip - 1) (> ip)
-   for Bluestein primes */
+/* Inner 5-smooth FFT length m for prime ip >= BLUESTEIN_MIN_PRIME */
 static inline int fftpack_conv_m(int ip) {
   return fftpack_is_rader_prime(ip)
              ? (ip - 1)
@@ -247,8 +318,7 @@ static inline int fftpack_powmod(int base, int exp, int mod) {
   return (int)res;
 }
 
-/* Smallest primitive root modulo odd prime ip when ip - 1 is 5-smooth
-   (distinct prime factors of ip - 1 are a subset of {2, 3, 5}) */
+/* Smallest primitive root modulo odd prime ip when ip - 1 is 5-smooth */
 static inline int fftpack_primitive_root_smooth5(int ip) {
   int m = ip - 1;
   int has3 = (m % 3 == 0);
@@ -265,8 +335,7 @@ static inline int fftpack_primitive_root_smooth5(int ip) {
   return 2;
 }
 
-/* Largest prime factor >= BLUESTEIN_MIN_PRIME in ifac (primes >= 7 sit in
-   ascending order at the end of ifac, so ifac[nf + 1] is largest), or 0 */
+/* Largest prime factor >= BLUESTEIN_MIN_PRIME in ifac, or 0 if none */
 static inline int fftpack_bluestein_max_prime(const int *ifac) {
   int nf = ifac[1];
   if (nf <= 0)
@@ -275,10 +344,23 @@ static inline int fftpack_bluestein_max_prime(const int *ifac) {
   return (last_ip >= BLUESTEIN_MIN_PRIME) ? last_ip : 0;
 }
 
-/* Maximum inner 5-smooth FFT size m across all prime factors >=
-   BLUESTEIN_MIN_PRIME in ifac (handles mixed Rader + Bluestein composites) */
-static inline int fftpack_conv_max_m(const int *ifac) {
+/* Precomputed per-prime Rader or Bluestein sub-plan node */
+typedef struct {
+  int ip;
+  int m;
+  int is_rader;
+  int ifac_m[FFTPACK_IFAC_MAX];
+  float *wa_m;        /* 32B-aligned twiddles for length-m CFFT (2*m floats) */
+  float *kernel_fft;  /* 32B-aligned half kernel DFT (2*(m/2 + 1) floats) */
+  float *chirp;       /* 32B-aligned half chirp (ip + 1 floats, Bluestein) */
+  uint32_t *perm;     /* Half-permutation g^v mod ip (m/2 uint32_t, Rader) */
+} fftpack_prime_node_t;
+
+/* Counts distinct prime factors >= BLUESTEIN_MIN_PRIME in ifac and sets
+   *m_max_out to the maximum inner 5-smooth FFT size m across them. */
+static inline int fftpack_count_conv_primes(const int *ifac, int *m_max_out) {
   int nf = ifac[1];
+  int count = 0;
   int m_max = 0;
   int prev_ip = 0;
   for (int k = 0; k < nf; k++) {
@@ -287,98 +369,108 @@ static inline int fftpack_conv_max_m(const int *ifac) {
       int m = fftpack_conv_m(ip);
       if (m > m_max)
         m_max = m;
+      count++;
       prev_ip = ip;
     }
   }
-  return m_max;
-}
-
-/* Rounds a float count up to a multiple of 8 (32 bytes) for SIMD alignment */
-static inline size_t fftpack_round8(size_t count) {
-  return (count + 7u) & ~(size_t)7u;
-}
-
-/* Advances p by 0..7 floats to a 32-byte boundary (requires +8 float slack) */
-static inline float *fftpack_align32(float *p) {
-  uintptr_t rem = (uintptr_t)p & 31u;
-  size_t pad = (rem == 0u) ? 0u : ((32u - rem) / sizeof(float));
-  return p + pad;
-}
-
-/* Scratch floats for Bluestein/Rader (a_buf + inner_ch + 32B alignment) */
-static inline size_t fftpack_blue_scratch_floats(int m_max) {
-  return 4u * (size_t)m_max + 8u;
-}
-
-/* Per-prime complex table size (wa_m + half-kernel_fft + half-perm or
-   half-chirp), rounded up to 8 floats (32 bytes) for SIMD alignment */
-static inline size_t fftpack_blue_prime_floats(int ip, int m) {
-  size_t aux = (m == ip - 1) ? (size_t)(m / 2) : (size_t)(ip + 1);
-  size_t raw = 2u * (size_t)m + 2u * (size_t)(m / 2 + 1) + aux;
-  return fftpack_round8(raw);
-}
-
-/* Scans odd prime factors >= 7 of nl (after 2, 3, 5 are stripped), sets
-   *p_max_out and *m_max_out (0 if none >= BLUESTEIN_MIN_PRIME), and returns
-   total per-prime table floats. */
-static inline size_t fftpack_blue_scan_primes(int nl, int *p_max_out,
-                                              int *m_max_out) {
-  int p_max = 0;
-  int m_max = 0;
-  size_t per_prime = 0;
-  for (int d = 7; nl > 1; d += 2) {
-    if (d > nl / d)
-      d = nl;
-    if (nl % d == 0) {
-      if (d >= BLUESTEIN_MIN_PRIME) {
-        int m = fftpack_conv_m(d);
-        if (d > p_max)
-          p_max = d;
-        if (m > m_max)
-          m_max = m;
-        per_prime += fftpack_blue_prime_floats(d, m);
-      }
-      while (nl % d == 0)
-        nl /= d;
-    }
-  }
-  *p_max_out = p_max;
   *m_max_out = m_max;
-  return per_prime;
+  return count;
 }
 
-/* Sums per-prime Bluestein table floats from an initialized ifac */
-static inline size_t fftpack_blue_tables_floats_ifac(const int *ifac) {
+/* Carves per-prime nodes and their 32B-aligned float / uint32_t sub-arrays */
+static inline fftpack_prime_node_t *fftpack_layout_prime_nodes(
+    fftpack_arena_t *c, const int *ifac, int num_primes) {
+  if (num_primes <= 0)
+    return NULL;
+  fftpack_prime_node_t *nodes = (fftpack_prime_node_t *)fftpack_arena_alloc(
+      c, (size_t)num_primes, sizeof(fftpack_prime_node_t), FFTPACK_PLAN_ALIGN);
   int nf = ifac[1];
-  size_t per_prime = 0;
   int prev_ip = 0;
-  int blue_idx = 0;
+  int idx = 0;
   for (int k = 0; k < nf; k++) {
     int ip = ifac[k + 2];
     if (ip >= BLUESTEIN_MIN_PRIME && ip != prev_ip) {
-      blue_idx++;
-      int m = FFTPACK_IFAC_SUB(ifac, blue_idx)[0];
-      per_prime += fftpack_blue_prime_floats(ip, m);
+      int m = fftpack_conv_m(ip);
+      int is_rad = (m == ip - 1);
+      float *wa_m = (float *)fftpack_arena_alloc(
+          c, 2u * (size_t)m, sizeof(float), 32u);
+      float *kfft = (float *)fftpack_arena_alloc(
+          c, 2u * (size_t)(m / 2 + 1), sizeof(float), 32u);
+      float *chirp = NULL;
+      uint32_t *perm = NULL;
+      if (is_rad) {
+        perm = (uint32_t *)fftpack_arena_alloc(
+            c, (size_t)(m / 2), sizeof(uint32_t), 16u);
+      } else {
+        chirp = (float *)fftpack_arena_alloc(
+            c, (size_t)(ip + 1), sizeof(float), 32u);
+      }
+      if (nodes != NULL) {
+        nodes[idx].ip         = ip;
+        nodes[idx].m          = m;
+        nodes[idx].is_rader   = is_rad;
+        nodes[idx].wa_m       = wa_m;
+        nodes[idx].kernel_fft = kfft;
+        nodes[idx].chirp      = chirp;
+        nodes[idx].perm       = perm;
+      }
+      idx++;
       prev_ip = ip;
     }
   }
-  return per_prime;
+  return nodes;
 }
 
-void fftpack_blue_init_tables(int *ifac, float *blue_scratch,
-                              float *prime_tables);
-void fftpack_blue_exec_inplace(int ip, float *a_buf, float *inner_ch,
-                               const float *chirp, const float *kernel_fft,
-                               float *wa_m, const int *ifac_m, float isign);
-void fftpack_rader_conv_core(int m, float *a_buf, float *inner_ch,
-                             const float *kernel_fft, float *wa_m,
-                             const int *ifac_m, float isign);
-void fftpack_cfftf_real_prime(int n, float * FFTPACK_RESTRICT r,
-                              float * FFTPACK_RESTRICT wsave,
-                              const int * FFTPACK_RESTRICT ifac);
-void fftpack_cfftb_real_prime(int n, float * FFTPACK_RESTRICT r,
-                              float * FFTPACK_RESTRICT wsave,
-                              const int * FFTPACK_RESTRICT ifac);
-#endif
+void fftpack_init_prime_nodes(fftpack_prime_node_t *nodes, int num_primes,
+                              float *conv_scratch);
+void fftpack_blue_exec_inplace(const fftpack_prime_node_t *node, float *a_buf,
+                               float *inner_ch, float isign);
+void fftpack_rader_conv_core(const fftpack_prime_node_t *node, float *a_buf,
+                             float *inner_ch, float isign);
+void fftpack_real_blue_prime_fwd(const fftpack_prime_node_t *node,
+                                 float * FFTPACK_RESTRICT r,
+                                 float * FFTPACK_RESTRICT conv_work);
+void fftpack_real_blue_prime_bwd(const fftpack_prime_node_t *node,
+                                 float * FFTPACK_RESTRICT r,
+                                 float * FFTPACK_RESTRICT conv_work);
+#endif /* !FFTPACK_NO_BLUESTEIN */
+
+/* Sub-plan arena carve (pure layout: computes *raw_work_out and *init_work_out
+   in floats) and table populate helpers shared across TUs */
+fftpack_cfft_plan *fftpack_cfft_carve(int n, fftpack_arena_t *c,
+                                      size_t *raw_work_out,
+                                      size_t *init_work_out);
+void fftpack_cfft_populate(fftpack_cfft_plan *plan, float *init_work);
+
+fftpack_drfft_plan *fftpack_drfft_carve(int n, fftpack_arena_t *c,
+                                        size_t *raw_work_out,
+                                        size_t *init_work_out);
+void fftpack_drfft_populate(fftpack_drfft_plan *plan, float *init_work);
+
+fftpack_dcosq_plan *fftpack_dcosq_carve(int n, fftpack_arena_t *c,
+                                        size_t *raw_work_out,
+                                        size_t *init_work_out);
+void fftpack_dcosq_populate(fftpack_dcosq_plan *plan, float *init_work);
+
+/* Finalizes an arena layout by carving either the embedded work buffer
+   (with_work != 0) or a one-time init tail when init_work > stack cap. */
+static inline float *fftpack_arena_carve_work(fftpack_arena_t *c,
+                                              int with_work, size_t raw_work,
+                                              size_t init_work,
+                                              float **plan_work_out) {
+  if (with_work) {
+    size_t wlen = (raw_work > init_work) ? raw_work : init_work;
+    float *w = (float *)fftpack_arena_alloc(c, wlen, sizeof(float), 32u);
+    if (plan_work_out != NULL)
+      *plan_work_out = w;
+    return w;
+  }
+  if (plan_work_out != NULL)
+    *plan_work_out = NULL;
+  if (init_work > (size_t)FFTPACK_INIT_STACK_FLOATS) {
+    return (float *)fftpack_arena_alloc(c, init_work, sizeof(float), 32u);
+  }
+  return NULL;
+}
 
 #endif /* FFTPACK_INTERNAL_H */

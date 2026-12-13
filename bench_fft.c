@@ -30,16 +30,15 @@ static double now_sec(void) {
 static void bench_length(int n, const char *desc, int iters) {
   size_t sz_n  = (size_t)n * sizeof(float);
   size_t sz_2n = (size_t)(2 * n) * sizeof(float);
-  size_t wr_len = fftpack_drffti_wsave_len(n);
-  size_t wc_len = fftpack_cffti_wsave_len(n);
-  size_t wsave_bytes = ((wr_len > wc_len) ? wr_len : wc_len) * sizeof(float);
+  size_t r_bytes = fftpack_drfft_plan_bytes(n);
+  size_t c_bytes = fftpack_cfft_plan_bytes(n);
+  size_t plan_bytes = (r_bytes > c_bytes) ? r_bytes : c_bytes;
 
   float *r_orig = (float *)malloc(sz_n);
   float *r_work = (float *)malloc(sz_n);
   float *c_orig = (float *)malloc(sz_2n);
   float *c_work = (float *)malloc(sz_2n);
-  float *wsave  = (float *)malloc(wsave_bytes);
-  int ifac[FFTPACK_IFAC_LEN];
+  void  *plan_mem = malloc(plan_bytes);
   volatile float sink = 0.0f;
 
   for (int i = 0; i < n; i++) {
@@ -50,28 +49,28 @@ static void bench_length(int n, const char *desc, int iters) {
   }
 
   /* 1. Benchmark RFFT (fftpack_drfftf) */
-  fftpack_drffti(n, wsave, ifac);
+  fftpack_drfft_plan *rplan = fftpack_drffti(n, plan_mem);
   for (int i = 0; i < n; i++) r_work[i] = r_orig[i];
-  fftpack_drfftf(n, r_work, wsave, ifac); /* Warmup */
+  fftpack_drfftf(rplan, r_work); /* Warmup */
 
   double t0 = now_sec();
   for (int it = 0; it < iters; it++) {
     for (int i = 0; i < n; i++) r_work[i] = r_orig[i];
-    fftpack_drfftf(n, r_work, wsave, ifac);
+    fftpack_drfftf(rplan, r_work);
     sink += r_work[0];
   }
   double t1 = now_sec();
   double rfft_us = ((t1 - t0) / (double)iters) * 1e6;
 
   /* 2. Benchmark CFFT (fftpack_cfftf) */
-  fftpack_cffti(n, wsave, ifac);
+  fftpack_cfft_plan *cplan = fftpack_cffti(n, plan_mem);
   for (int i = 0; i < 2 * n; i++) c_work[i] = c_orig[i];
-  fftpack_cfftf(n, c_work, wsave, ifac); /* Warmup */
+  fftpack_cfftf(cplan, c_work); /* Warmup */
 
   double t2 = now_sec();
   for (int it = 0; it < iters; it++) {
     for (int i = 0; i < 2 * n; i++) c_work[i] = c_orig[i];
-    fftpack_cfftf(n, c_work, wsave, ifac);
+    fftpack_cfftf(cplan, c_work);
     sink += c_work[0];
   }
   double t3 = now_sec();
@@ -85,7 +84,7 @@ static void bench_length(int n, const char *desc, int iters) {
   free(r_work);
   free(c_orig);
   free(c_work);
-  free(wsave);
+  free(plan_mem);
 }
 
 int main(void) {
